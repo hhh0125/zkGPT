@@ -11,12 +11,15 @@ namespace {
 using Clock=std::chrono::steady_clock;
 struct Timer {double&value;Clock::time_point start=Clock::now();explicit Timer(double&v):value(v){}~Timer(){value+=std::chrono::duration<double>(Clock::now()-start).count();}};
 }
-Mode configuredMode(){
- const auto*p=std::getenv("ZKGPT_NATIVE_GKR_SUMCHECK");if(!p || std::string(p)=="sigma")return Mode::Sigma;
- need(std::string(p)=="masked-research-v1","unknown Native GKR sumcheck version");return Mode::MaskedResearch;
+void validateConfiguration(){
+ const auto*value=std::getenv("ZKGPT_NATIVE_GKR_SUMCHECK");
+ if(!value)return;
+ const std::string version(value);
+ need(version!="sigma","Sigma GKR is no longer supported");
+ need(version=="masked-research-v1","unknown Native GKR sumcheck version");
 }
 PhaseMeasure::~PhaseMeasure(){
- std::cerr<<std::setprecision(12)<<"NATIVE_SUMCHECK {\"role\":"<<std::quoted(role)<<",\"prover\":"<<(prover?"true":"false")<<",\"masked\":"<<(masked?"true":"false")<<",\"rounds\":"<<rounds<<",\"total_seconds\":"<<std::chrono::duration<double>(Clock::now()-started).count()<<",\"seconds\":{";
+ std::cerr<<std::setprecision(12)<<"NATIVE_SUMCHECK {\"role\":"<<std::quoted(role)<<",\"prover\":"<<(prover?"true":"false")<<",\"masked\":true,\"rounds\":"<<rounds<<",\"total_seconds\":"<<std::chrono::duration<double>(Clock::now()-started).count()<<",\"seconds\":{";
  const char*names[]={"mask_generation","mask_commitment","sum_opening","initial_boundary","recurrence","endpoint_opening"};
  for(unsigned i=0;i<6;++i){if(i)std::cerr<<',';std::cerr<<std::quoted(names[i])<<':'<<seconds[i];}std::cerr<<"}}\n";
 }
@@ -78,7 +81,7 @@ Hidden Mask::finish(IO&io,Random*rng){
 }
 Reduction matrix(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,detail::MatrixArithmetic*arithmetic){
  need(n && n<=(1u<<24) && !(n&(n-1)),"Native Matrix domain");need(!io.prover() || (rng && (arithmetic || factors.size()==2)),"Native Matrix private shape");
- PhaseMeasure measure{role,io.prover(),true};Mask mask(io,r1::log2exact(n),initial,rng,role+"/masked",measure);
+ PhaseMeasure measure{role,io.prover()};Mask mask(io,r1::log2exact(n),initial,rng,role+"/masked",measure);
  Expression expression{2,{{Fr(1),{0,1}}}};std::vector<std::vector<Fr>>folded(2);std::vector<Fr>point;std::size_t current=n;
  while(current>1){
   std::array<Fr,3>c{Fr(0),Fr(0),Fr(0)};

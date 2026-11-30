@@ -48,6 +48,7 @@ target_include_directories(paper_r2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CNPY_IN
 
 add_library(paper_r7 STATIC
     paper_r7_native_masked.cpp
+    paper_r7_circuit_squeeze.cpp
     paper_r7_lasso_masked.cpp
     paper_r7_category_auth.cpp
     paper_r7_category_commitments.cpp
@@ -101,6 +102,10 @@ target_compile_options(paper_r2 PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(paper_r7 PUBLIC paper_r2 OpenSSL::Crypto)
 
 target_compile_options(paper_r7 PRIVATE -Wall -Wextra -Werror)
+
+if(ENABLE_ASAN)
+ target_compile_definitions(paper_r7 PRIVATE ZKGPT_ASAN_ALLOCATOR=1)
+endif()
 
 add_executable(r7_full12_witness paper_r7_full12_witness_main.cpp)
 
@@ -270,6 +275,7 @@ if(ZKGPT_CATEGORY_FROZEN_TESTS)
  target_link_libraries(r7_category_frozen_tests PRIVATE paper_r7)
  target_compile_options(r7_category_frozen_tests PRIVATE -ffunction-sections -fdata-sections)
  target_link_options(r7_category_frozen_tests PRIVATE -Wl,--gc-sections)
+ add_test(NAME r7_squeezed_mapping_differential COMMAND r7_category_frozen_tests squeezed-map)
  add_test(NAME r7_category_unbounded_index COMMAND r7_category_frozen_tests unbounded)
  add_test(NAME r7_direct_mapping_run COMMAND r7_category_frozen_tests direct-run)
  add_test(NAME r7_parallel_mapping_templates COMMAND r7_category_frozen_tests parallel-templates)
@@ -286,4 +292,12 @@ if(ZKGPT_CATEGORY_FROZEN_TESTS)
  add_test(NAME r7_single_root_layout COMMAND r7_single_root_tests layout)
  add_test(NAME r7_single_root_msm COMMAND r7_single_root_tests msm)
  add_test(NAME r7_single_root_protocol COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/r7_single_root_tests.py $<TARGET_FILE:r7_single_root_tests>)
+endif()
+
+option(ZKGPT_CIRCUIT_SQUEEZE_TESTS "Build public circuit squeeze plan tests" OFF)
+if(ZKGPT_CIRCUIT_SQUEEZE_TESTS)
+ add_executable(r7_circuit_squeeze_tests paper_r7_circuit_squeeze_tests.cpp)
+ target_link_libraries(r7_circuit_squeeze_tests PRIVATE paper_r7)
+ target_link_options(r7_circuit_squeeze_tests PRIVATE -Wl,--gc-sections)
+ add_test(NAME r7_circuit_squeeze_plan COMMAND r7_circuit_squeeze_tests)
 endif()

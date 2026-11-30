@@ -1,6 +1,5 @@
 #include "paper_r7_lasso_masked.hpp"
 #include "paper_r7_oneblock_sumcheck.hpp"
-#include "paper_r7_matrix_arithmetic.hpp"
 #include "paper_r7_perf5_profile.hpp"
 #include "paper_r7_product_kernels.hpp"
 #include <algorithm>
@@ -73,34 +72,29 @@ std::vector<Fr>expressionPolynomial(const Expression&e,std::size_t current,const
  return expressionPolynomialLoaded(e,current,[&](std::size_t k,std::size_t i)->Fr{return first?factors[k](i):folded[k][i];});
 }
 }
-static Reduction expressionSumcheckImpl(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,const Expression&e,Random*rng,const std::string&role,bool product,const ProductInputs*inputs=nullptr,detail::MatrixArithmetic*matrix=nullptr){
+static Reduction expressionSumcheckImpl(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,const Expression&e,Random*rng,const std::string&role,bool product,const ProductInputs*inputs=nullptr){
  const bool b2=perf6::enabled("ZKGPT_PERF6_B2");perf6::ScopedMessages message_options(b2);
- unsigned degree=0;{perf5::Scope t(perf5::ExpressionInit);need(n && n<=(1u<<24) && !(n&(n-1)) && e.factor_count>0 && e.factor_count<=8 && !e.terms.empty() && e.terms.size()<=16,"Oneblock expression bounds");need(initial.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");Writer statement;statement.text("R7-ONEBLOCK-HIDDEN-EXPRESSION-SUMCHECK-v1");statement.number(n,8);statement.number(e.factor_count);statement.raw(encode(initial.handle));statement.number(e.terms.size());for(auto&t:e.terms){need(t.factors.size()<=3,"Oneblock expression degree");degree=std::max(degree,unsigned(t.factors.size()));statement.scalar(t.coefficient);statement.number(t.factors.size());for(auto i:t.factors){need(i<e.factor_count,"Oneblock expression factor index");statement.number(i);}}bindPublic(io,role+"/statement",statement.b);if(io.prover())need((matrix || factors.size()==e.factor_count) && rng,"Oneblock expression witness shape");}
+ unsigned degree=0;{perf5::Scope t(perf5::ExpressionInit);need(n && n<=(1u<<24) && !(n&(n-1)) && e.factor_count>0 && e.factor_count<=8 && !e.terms.empty() && e.terms.size()<=16,"Oneblock expression bounds");need(initial.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");Writer statement;statement.text("R7-ONEBLOCK-HIDDEN-EXPRESSION-SUMCHECK-v1");statement.number(n,8);statement.number(e.factor_count);statement.raw(encode(initial.handle));statement.number(e.terms.size());for(auto&t:e.terms){need(t.factors.size()<=3,"Oneblock expression degree");degree=std::max(degree,unsigned(t.factors.size()));statement.scalar(t.coefficient);statement.number(t.factors.size());for(auto i:t.factors){need(i<e.factor_count,"Oneblock expression factor index");statement.number(i);}}bindPublic(io,role+"/statement",statement.b);if(io.prover())need(factors.size()==e.factor_count && rng,"Oneblock expression witness shape");}
  std::vector<std::vector<Fr>>folded(e.factor_count);Hidden previous=initial;std::vector<Fr>point;std::size_t current=n;unsigned round=0;
  while(current>1){auto name=role+"/round/"+std::to_string(round);std::vector<Fr>coeff(degree+1,Fr(0));if(io.prover()){
    perf5::Scope t(perf5::Polynomial);
    perf5::Scope round_time(round?perf5::PolynomialLater:perf5::PolynomialFirst,product);
    if(auto*c=perf5::context){if(product){++c->a2_calls;c->a2_pairs+=current/2;if(!inputs && !round)c->poly_callbacks+=3*current;}if(inputs && !round){++c->c2_polynomial_calls;c->c2_polynomial_pairs+=current/2;}}
    perf5::Scope a2_time(perf5::A2Polynomial,product);perf5::Scope c2_time(perf5::C2Input,inputs && !round);
-   if(matrix){auto c=matrix->polynomial();coeff.assign(c.begin(),c.end());}
-   else coeff=product?(inputs && !round?detail::productPolynomialContiguous(*inputs):detail::productPolynomial(current,factors,folded,!round)):detail::expressionPolynomial(e,current,factors,folded,!round);
+   coeff=product?(inputs && !round?detail::productPolynomialContiguous(*inputs):detail::productPolynomial(current,factors,folded,!round)):detail::expressionPolynomial(e,current,factors,folded,!round);
   }
   std::vector<Hidden>h;{perf5::Scope t(perf5::Messages);perf5::Scope b2_time(perf5::B2Message,b2);h={previous};for(unsigned k=0;k<=degree;++k)h.push_back(exchangeHidden(io,name+"/c/"+std::to_string(k),coeff[k],rng));{perf5::Scope recurrence(perf5::Recurrence);Relations r;r.role=name+"/recurrence";for(auto&v:h)r.handles.push_back(v.handle);std::vector<Fr>line(h.size(),Fr(1));line[0]=Fr(-1);line[1]=Fr(2);r.linear={line};sigma(io,r,io.prover()?&h:nullptr,rng);}}
   Fr challenge;{perf5::Scope t(perf5::Challenge);challenge=io.coin(name+"/r");point.push_back(challenge);std::vector<Hidden>polynomial(h.begin()+1,h.end());std::vector<Fr>powers;Fr power=1;for(unsigned k=0;k<=degree;++k){powers.push_back(power);power*=challenge;}previous=combine(io.session(),name+"/derived",polynomial,powers);bindPublic(io,name+"/derived",encode(previous.handle));}
   {perf5::Scope t(perf5::Fold);if(io.prover()){perf5::Scope round_time(round?perf5::FoldLater:perf5::FoldFirst,product);
-   if(matrix)matrix->fold(challenge);
-   else if(product && (!inputs || round)){
+   if(product && (!inputs || round)){
     if(!round && perf5::context)perf5::context->fold_callbacks+=3*current;
     detail::foldNativeProduct(current,challenge,folded,!round,[&](unsigned k,std::size_t i){return factors[k](i);},detail::nativeWorkers());
    }else if(inputs && !round){perf5::Scope c2_time(perf5::C2Fold);if(auto*c=perf5::context){++c->c2_fold_calls;c->c2_fold_pairs+=current/2;}detail::foldProductInputs(*inputs,challenge,folded);}else for(std::size_t k=0;k<e.factor_count;++k){if(!round){folded[k].resize(current/2);for(std::size_t j=0;j<current/2;++j){auto a=factors[k](2*j);folded[k][j]=a+challenge*(factors[k](2*j+1)-a);}}else{for(std::size_t j=0;j<current/2;++j)folded[k][j]=folded[k][2*j]+challenge*(folded[k][2*j+1]-folded[k][2*j]);folded[k].resize(current/2);}}}
   }current/=2;++round;
  }
- perf5::Scope endpoint_scope(perf5::Endpoint);perf5::Scope b2_time(perf5::B2Message,b2);std::vector<Hidden>ends;for(std::size_t k=0;k<e.factor_count;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(matrix?matrix->values[k][0]:n==1?factors[k](0):folded[k][0]):Fr(0),rng));endpoint(io,previous,ends,e,rng,role+"/terminal");return {initial,ends,point};
+ perf5::Scope endpoint_scope(perf5::Endpoint);perf5::Scope b2_time(perf5::B2Message,b2);std::vector<Hidden>ends;for(std::size_t k=0;k<e.factor_count;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(n==1?factors[k](0):folded[k][0]):Fr(0),rng));endpoint(io,previous,ends,e,rng,role+"/terminal");return {initial,ends,point};
 }
 Reduction expressionSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,const Expression&e,Random*rng,const std::string&role){return expressionSumcheckImpl(io,n,initial,factors,e,rng,role,false);}
-Reduction detail::matrixExpressionSumcheck(IO&io,std::size_t n,const Hidden&initial,detail::MatrixArithmetic*matrix,Random*rng,const std::string&role){
- return expressionSumcheckImpl(io,n,initial,{},Expression{2,{{Fr(1),{0,1}}}},rng,role,false,nullptr,matrix);
-}
 Reduction productSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductInputs*inputs,bool){
  if(inputs)need(io.prover() && n && n<=(1u<<24) && inputs->equality.size()==n && inputs->children.size()==2*n,"Product native input binding");
  perf5::Scope independent_time(perf5::IndependentProduct);

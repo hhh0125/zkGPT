@@ -4,20 +4,11 @@
 #include <chrono>
 namespace zkgpt::r7::oneblock::native_masked {
 inline constexpr const char* suite="R7-NATIVE-GKR-MASKED-QUADRATIC-HIDDEN-A3-RESEARCH-v1";
-enum class Mode { Sigma, MaskedResearch };
-Mode configuredMode();
-inline thread_local Mode active=Mode::Sigma;
-class ScopedMode {
- Mode previous_;
- public:explicit ScopedMode(Mode mode):previous_(active){active=mode;}
- ~ScopedMode(){active=previous_;}
- ScopedMode(const ScopedMode&)=delete;ScopedMode&operator=(const ScopedMode&)=delete;
-};
-inline bool enabled(){return active==Mode::MaskedResearch;}
+void validateConfiguration();
 struct PhaseMeasure {
- std::string role;bool prover,masked;std::size_t rounds=0;std::array<double,6>seconds{};
+ std::string role;bool prover;std::size_t rounds=0;std::array<double,6>seconds{};
  std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
- PhaseMeasure(std::string name,bool isP,bool mask):role(std::move(name)),prover(isP),masked(mask){}
+ PhaseMeasure(std::string name,bool isP):role(std::move(name)),prover(isP){}
  PhaseMeasure(const PhaseMeasure&)=delete;PhaseMeasure&operator=(const PhaseMeasure&)=delete;
  ~PhaseMeasure();
 };

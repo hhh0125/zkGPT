@@ -1,6 +1,7 @@
 #pragma once
 
 #include "paper_r7_sigma.hpp"
+#include "paper_r7_circuit_squeeze.hpp"
 #include <circuit.h>
 
 class prover;
@@ -13,6 +14,8 @@ struct GKRTerminal {
  std::size_t actual=0,padded=0;
  std::vector<Fr> point;
  crypto::Hidden value;
+ std::string relation_id;
+ std::vector<u32> canonical_members;
 };
 
 // This result proves only the arithmetic reduction to these exact terminal
@@ -29,5 +32,8 @@ struct PendingGKR {
 // Native R6 GKR output is the public zero; X/Y are separately Master-bound.
 PendingGKR runHiddenGKR(crypto::IO&,const layeredCircuit&,::prover* onlyP,
                        std::size_t sequence_length,crypto::Random* onlyP_random);
+
+PendingGKR runSqueezedGKR(crypto::IO&,const layeredCircuit&,const CircuitSqueezePlan&,
+                          ::prover* onlyP,crypto::Random* onlyP_random);
 
 }

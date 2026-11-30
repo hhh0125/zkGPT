@@ -758,6 +758,25 @@ void Commitments::deferNativeTerminal(const std::string&id,const std::vector<std
  }
  deferBaseMapped(id,indices.size(),padded,[&indices](std::size_t j){return indices.at(j);},h,q,&indices);
 }
+void Commitments::deferSqueezedNativeTerminal(const std::string&id,
+ const std::vector<const std::vector<std::uint32_t>*>&segments,std::size_t padded,
+ const Hidden&h,const std::vector<Fr>&q){
+ need(!segments.empty(),"Squeezed terminal missing source segments");
+ std::vector<std::size_t> ends;
+ ends.reserve(segments.size());
+ std::size_t actual=0;
+ for(const auto*source:segments){
+  need(source && !source->empty() && source->size()<=padded-actual,"Squeezed terminal segment bounds");
+  actual+=source->size();
+  ends.push_back(actual);
+ }
+ auto source=[segments,ends=std::move(ends)](std::size_t slot){
+  const auto i=std::upper_bound(ends.begin(),ends.end(),slot)-ends.begin();
+  need(std::size_t(i)<segments.size(),"Squeezed terminal coordinate bounds");
+  return segments[i]->at(slot-(i?ends[i-1]:0));
+ };
+ deferBaseMapped(id,actual,padded,std::move(source),h,q,nullptr);
+}
 void Commitments::deferBaseMapped(const std::string&id,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>index,const Hidden&h,const std::vector<Fr>&q,const void*descriptor){need(actual>0 && actual<=padded,"classified base claim shape");
  if(static_source_enabled_){auto base=staticBase();Claim c{id,"native-base/"+id,h,q,padded,[base,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};return {base->at(index(j)),Fr(0),false};}};c.static_locator=true;deferTrusted(std::move(c),descriptor);return;}
  deferTrusted({id,"native-base/"+id,h,q,padded,[this,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};auto at=index(j);need(at<baseSize(layout_),"classified base map out of bounds");return {baseCoordinate(layout_,at),Fr(0),false};}},descriptor);}

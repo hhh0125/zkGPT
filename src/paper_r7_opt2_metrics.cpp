@@ -5,12 +5,16 @@
 #include <iostream>
 #include <array>
 namespace {thread_local std::uint64_t allocations=0,allocated_bytes=0;thread_local unsigned tracing=0;}
+// ASan must own both sides of allocation and deallocation, including the
+// standard nothrow operators. Release builds retain the allocation counters.
+#ifndef ZKGPT_ASAN_ALLOCATOR
 void* operator new(std::size_t n){for(;;){if(void*p=std::malloc(n?n:1)){if(tracing){++allocations;allocated_bytes+=n;}return p;}auto handler=std::get_new_handler();if(!handler)throw std::bad_alloc();handler();}}
 void* operator new[](std::size_t n){return ::operator new(n);}
 void operator delete(void*p)noexcept{std::free(p);}
 void operator delete[](void*p)noexcept{std::free(p);}
 void operator delete(void*p,std::size_t)noexcept{std::free(p);}
 void operator delete[](void*p,std::size_t)noexcept{std::free(p);}
+#endif
 namespace zkgpt::r7::crypto {
 double processCPU(){timespec t{};clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);return t.tv_sec+t.tv_nsec*1e-9;}
 bool opt2MetricsEnabled(){static bool enabled=std::getenv("ZKGPT_OPT2_METRICS")!=nullptr;return enabled;}

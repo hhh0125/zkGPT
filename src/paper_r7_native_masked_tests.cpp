@@ -14,9 +14,9 @@
 #include <iomanip>
 using namespace zkgpt::r7;using namespace oneblock;
 struct Observe:IO{
- IO&base;bool masked;std::string attack;bool hit=false;std::size_t rounds=0,legacy=0;std::chrono::steady_clock::time_point sigma_start;std::string sigma_role;bool sigma_pending=false;std::map<std::string,double>recurrence;
+ IO&base;std::string attack;bool hit=false;std::size_t rounds=0,legacy=0;std::chrono::steady_clock::time_point sigma_start;std::string sigma_role;bool sigma_pending=false;std::map<std::string,double>recurrence;
  void endSigma(){if(sigma_pending){recurrence[sigma_role]+=std::chrono::duration<double>(std::chrono::steady_clock::now()-sigma_start).count();sigma_pending=false;}}
- Observe(IO&b,bool m,std::string a):base(b),masked(m),attack(std::move(a)){}
+ Observe(IO&b,std::string a):base(b),attack(std::move(a)){}
  bool prover()const override{return base.prover();}std::string session()const override{return base.session();}Digest prefix()const override{return base.prefix();}
  Fr coin(const std::string&s)override{endSigma();return base.coin(s);}
  Bytes message(const std::string&s,const Bytes&b={})override{
@@ -54,7 +54,6 @@ struct MatrixTraceIO final:IO {
 };
 void matrixProtocolDifferential(){
  constexpr std::size_t n=16;
- for(bool masked:{false,true}){
   const Value left=[](std::size_t j){return Fr(j+1);},right=[](std::size_t j){return Fr(j*j+2);};
   MatrixTraceIO before,after;
   MatrixFixtureRandom first,second;
@@ -64,10 +63,9 @@ void matrixProtocolDifferential(){
    sum+=left(j)*right(j);candidate.values[0].push_back(left(j));candidate.values[1].push_back(right(j));
   }
   auto lhs=exchangeHidden(before,"fixture/initial",sum,&first),rhs=exchangeHidden(after,"fixture/initial",sum,&second);
-  const auto a=masked?native_masked::matrix(before,n,lhs,{left,right},&first,"fixture/matrix"):expressionSumcheck(before,n,lhs,{left,right},Expression{2,{{Fr(1),{0,1}}}},&first,"fixture/matrix");
-  const auto b=masked?native_masked::matrix(after,n,rhs,{},&second,"fixture/matrix",&candidate):detail::matrixExpressionSumcheck(after,n,rhs,&candidate,&second,"fixture/matrix");
+  const auto a=native_masked::matrix(before,n,lhs,{left,right},&first,"fixture/matrix");
+  const auto b=native_masked::matrix(after,n,rhs,{},&second,"fixture/matrix",&candidate);
   need(a.point==b.point && a.endpoints[0].value==b.endpoints[0].value && a.endpoints[1].value==b.endpoints[1].value && before.messages==after.messages,"fixed-random matrix transcript and endpoints differ");
- }
 }
 void matrixArithmeticTest(bool bench){
  const std::size_t n=std::size_t(1)<<(bench?14:16);
@@ -109,22 +107,21 @@ void matrixArithmeticTest(bool bench){
 }
 int main(int argc,char**argv){try{
  if(argc==2){r1::init();const bool bench=std::string(argv[1])=="microbench";matrixArithmeticTest(bench);if(!bench)matrixProtocolDifferential();return 0;}
- need(argc==7 || argc==8,"prove|verify matrix|native sigma|masked n proof fault [attack]");
- r1::init();std::string action=argv[1],kind=argv[2],mode=argv[3],path=argv[5],fault=argv[6];auto n=std::stoull(argv[4]);
- need(n && !(n&(n-1)) && n<=(1u<<20),"test domain");need(mode=="masked" || mode=="sigma","mode");
+ need(argc==6 || argc==7,"prove|verify matrix|native|fconn n proof fault [attack]");
+ r1::init();std::string action=argv[1],kind=argv[2],path=argv[4],fault=argv[5];auto n=std::stoull(argv[3]);
+ need(n && !(n&(n-1)) && n<=(1u<<20),"test domain");
  bool isP=action=="prove";need(isP || action=="verify","action");
- bool selected=mode=="masked";native_masked::ScopedMode selection(selected?native_masked::Mode::MaskedResearch:native_masked::Mode::Sigma);
- fs::Binding binding{"Unit","NATIVE-GKR-MASKED-v1/"+kind+"/"+mode,fs::generatorIdentity(),{}};Writer instance;instance.text(kind);instance.text(mode);instance.number(n,8);binding.public_instance=instance.b;
+ fs::Binding binding{"Unit","NATIVE-GKR-MASKED-v1/"+kind,fs::generatorIdentity(),{}};Writer instance;instance.text(kind);instance.number(n,8);binding.public_instance=instance.b;
  std::unique_ptr<fs::FsIO>wire;if(isP)wire=std::make_unique<fs::FsProverIO>(path,binding);else wire=std::make_unique<fs::FsVerifierIO>(path,binding);
  if(isP)r1::writeFile(path+".statement.bin",binding.public_instance);
- Observe io(*wire,selected,argc==8?argv[7]:"");SessionRandom rng;Random*random=isP?&rng:nullptr;
+ Observe io(*wire,argc==7?argv[6]:"");SessionRandom rng;Random*random=isP?&rng:nullptr;
  auto started=std::chrono::steady_clock::now();
  Value a=isP?Value([](std::size_t i){return Fr(int(i%7)+2);}):Value{},b=isP?Value([](std::size_t i){return Fr(int(i%11)+1);}):Value{};
  if(kind=="matrix"){
   auto av=exchangeVector(io,"fixture/x",n,n,a,random),bv=exchangeVector(io,"fixture/w",n,n,b,random);
   Fr sum=0;if(isP)for(std::size_t j=0;j<n;++j)sum+=a(j)*b(j);if(isP && fault=="result")sum+=Fr(1);
   auto initial=exchangeHidden(io,"fixture/initial",sum,random);
-  auto reduction=selected?native_masked::matrix(io,n,initial,isP?std::vector<Value>{a,b}:std::vector<Value>{},random,"fixture/matrix"):expressionSumcheck(io,n,initial,isP?std::vector<Value>{a,b}:std::vector<Value>{},Expression{2,{{Fr(1),{0,1}}}},random,"fixture/matrix");
+  auto reduction=native_masked::matrix(io,n,initial,isP?std::vector<Value>{a,b}:std::vector<Value>{},random,"fixture/matrix");
   for(unsigned k=0;k<2;++k)(k?bv:av).open(io,{reduction.point,reduction.endpoints[k].handle},isP?&reduction.endpoints[k]:nullptr,random,"fixture/source/"+std::to_string(k));
  }else if(kind=="native" || kind=="fconn"){
   need(n>=2,"native phase must have variable");::prover p;layeredCircuit graph;graph.init(0,3);
@@ -154,8 +151,8 @@ int main(int argc,char**argv){try{
    stage2::ScopedIO scoped(io,"fixture/source/"+std::to_string(j++));hyrax_a3::dotProduct(scoped,source,t.value.handle,functional,isP?&witness:nullptr,random);
   }
  }else need(false,"fixture kind");
- io.endSigma();wire->finish();std::cerr<<wire->metadataJson()<<"\n";for(auto&[role,value]:io.recurrence)std::cerr<<"ROUND_SIGMA "<<std::quoted(role)<<" "<<std::setprecision(12)<<value<<"\n";if(selected && n>1)need(io.rounds>0 && io.legacy==0,"masked mode executed old per-round Sigma");if(!selected)need(io.rounds==0,"Sigma baseline changed");
- if(argc==8)need(io.hit,"attack target missing");
+ io.endSigma();wire->finish();std::cerr<<wire->metadataJson()<<"\n";for(auto&[role,value]:io.recurrence)std::cerr<<"ROUND_SIGMA "<<std::quoted(role)<<" "<<std::setprecision(12)<<value<<"\n";if(n>1)need(io.rounds>0 && io.legacy==0,"Native GKR masked execution");
+ if(argc==7)need(io.hit,"attack target missing");
  rusage usage{};getrusage(RUSAGE_SELF,&usage);
  std::cout<<std::setprecision(12)<<"RESULT {\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<",\"proof_bytes\":"<<wire->proofBytes()<<",\"peak_rss_kib\":"<<usage.ru_maxrss<<",\"masked_rounds\":"<<io.rounds<<",\"legacy_rounds\":"<<io.legacy<<",\"complete\":true}\n";return 0;
  }catch(const std::exception&e){std::cerr<<"REJECT "<<e.what()<<"\n";return 1;}}

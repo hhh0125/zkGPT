@@ -131,6 +131,10 @@ class Commitments {
  // The caller borrows an index vector from the immutable verifier-local
  // circuit for the entire authentication session.
  void deferNativeTerminal(const std::string&,const std::vector<std::uint32_t>&,std::size_t padded,const Hidden&,const std::vector<Fr>&);
+ // Each segment borrows a canonical index vector. Concatenation order is
+ // the packed MLE order, followed by the existing structural zero tail.
+ void deferSqueezedNativeTerminal(const std::string&,const std::vector<const std::vector<std::uint32_t>*>&,
+                                  std::size_t padded,const Hidden&,const std::vector<Fr>&);
  // Protocol1(6),(7) candidate; real Oneblock replacement gate passed.
  void authenticateUnifiedInput(const std::vector<Fr>&public_x);
  bool authenticated()const{return authenticated_;}

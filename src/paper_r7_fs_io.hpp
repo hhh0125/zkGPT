@@ -13,6 +13,8 @@ inline constexpr const char* nativeMaskedSuite="R7-ONEBLOCK-NATIVE-GKR-MASKED-HI
 inline constexpr const char* nativeMaskedFull12Suite="R7-FULL12-NATIVE-GKR-MASKED-HIDDEN-A3-RESEARCH-v2";
 inline constexpr const char* allMaskedSuite="R7-ONEBLOCK-NATIVE-AND-LASSO-MASKED-HIDDEN-A3-RESEARCH-v2";
 inline constexpr const char* allMaskedFull12Suite="R7-FULL12-NATIVE-AND-LASSO-MASKED-HIDDEN-A3-RESEARCH-v2";
+inline constexpr const char* squeezeFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIVE-MASKED-SINGLE-HYRAX-v1";
+inline constexpr const char* squeezeAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-v1";
 inline constexpr const char* hashSuite="SHA256-REJECT-LE32-NONZERO-v1";
 inline constexpr const char* verifiedStatus="FS_NIZK_CANDIDATE_VERIFIED";
 struct Binding {std::string proof_type,context,parameter_id;Bytes public_instance;};

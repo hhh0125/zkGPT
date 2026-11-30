@@ -53,3 +53,14 @@ legacy functions can reference implementations removed from this mainline.
 The exact cleanup list, original source backup, source hashes, bounded runtime
 checks and build logs are in `reports/SRC-FULL12-MAINLINE-20261116-v1/`.
 The prior flattening evidence remains in `reports/SRC-FULL12-FLAT-20261116-v1/`.
+
+GKR always uses Native Masked Sumcheck. Leave `ZKGPT_NATIVE_GKR_SUMCHECK`
+unset. The legacy `masked-research-v1` value remains valid in existing run
+configurations. The retired `sigma` value fails with an explicit diagnostic.
+The Lasso Sumcheck selection is independent.
+
+Full12 uses ordinary circuit squeeze and batched matrices by default. To
+select a comparison profile, set `ZKGPT_CIRCUIT_SQUEEZE` to `serial`,
+`ordinary`, `matrix`, or `full` in both processes. Each squeezed proof
+binds its independently derived plan and selected profile. Candidate
+verification keeps the production gate closed.

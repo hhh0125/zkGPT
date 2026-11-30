@@ -307,9 +307,42 @@ void negative(){
  {Fixture f;Access::add(*f.c,claim(f,"session",1,[](std::size_t){return cl::Located{{0,0},Fr(0),false};}));Access::wrongSession(*f.c);rejects([&]{Access::bias(*f.c,0);},"cross-session");}
  {cl::mapping::Store store(0);cl::mapping::Plan p;cl::mapping::Builder builder(p,store,0,3);builder.finish(true);need(p.frozen && p.run_count==0,"empty mapping frozen");}
 }
-void protocol(fs::FsIO&io,bool file){auto l=layout();cl::Prepared prepared;OSRandom rng;std::vector<Fr>x;for(unsigned j=0;j<13;++j)x.emplace_back(j+1);cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);c.constrainBaseTails();Access::budget(c,file?480:1u<<20,4u<<20);
+void squeezedMappingDifferential() {
+ Fixture f;
+ std::vector<u32> first,second,flat;
+ for(std::size_t i=0;i<123;++i) {
+  const auto coordinate=(i*17+i*i)%39;
+  flat.push_back(coordinate);
+  (i<71?first:second).push_back(coordinate);
+ }
+ const std::vector<Fr> point(7,Fr(3));
+ const auto h=oneblock::publicHidden(f.io,"squeezed-test",Fr(0));
+ f.c->deferNativeTerminal("flat",flat,128,h,point);
+ f.c->deferSqueezedNativeTerminal("segments",{&first,&second},128,h,point);
+ for(unsigned root=0;root<3;++root)
+  need(Access::k(*f.c,root,{Fr(1),Fr(0)})==Access::k(*f.c,root,{Fr(0),Fr(1)}),
+       "Squeezed mapping PublicK coefficients differ");
+ need(Access::bias(*f.c,0)==Access::bias(*f.c,1),"Squeezed mapping public contribution differs");
+ need(Access::digest(*f.c,0)==Access::digest(*f.c,1),"Squeezed mapping freeze digest differs");
+ std::cout<<"PASS segmented mapping coefficients, PublicX bias, repeats and zero padding\n";
+}
+void protocol(fs::FsIO&io,bool file,bool aggregate=false){auto l=layout();cl::Prepared prepared;OSRandom rng;std::vector<Fr>x;for(unsigned j=0;j<13;++j)x.emplace_back(j+1);cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);c.constrainBaseTails();Access::budget(c,file?480:1u<<20,4u<<20);
  auto point=std::vector<Fr>(7,Fr(2));auto w=r1::weights(point);Fr value=0;for(std::size_t j=0;j<128;++j)value+=w[j]*Fr((j*17+j*j)%39+1);
- auto h=oneblock::exchangeHidden(io,"claim/evaluation",value,io.prover()?&rng:nullptr);std::size_t calls=0;c.deferBase("claim",128,128,[&](std::size_t j){++calls;return (j*17+j*j)%39;},h,point);need(calls==128,"protocol mapping initial scan");c.authenticateUnifiedInput(x);need(c.authenticated() && calls==128,"protocol no callbacks after freeze");Access::check(c,0,128);Access::check(c,1,16);need(std::string(Access::plan(c,0).reason)==(file?"FROZEN_ROOT_FILE":"FROZEN_ROOT_RAM"),"protocol RAM/file frozen");}
+ auto h=oneblock::exchangeHidden(io,"claim/evaluation",value,io.prover()?&rng:nullptr);
+ std::size_t calls=0;
+ std::vector<u32> first,second;
+ if(aggregate) {
+  for(std::size_t j=0;j<128;++j)(j<71?first:second).push_back((j*17+j*j)%39);
+  c.deferSqueezedNativeTerminal("claim",{&first,&second},128,h,point);
+ } else {
+  c.deferBase("claim",128,128,[&](std::size_t j){++calls;return (j*17+j*j)%39;},h,point);
+  need(calls==128,"protocol mapping initial scan");
+ }
+ c.authenticateUnifiedInput(x);
+ need(c.authenticated() && c.logicalCommitments()==1 && calls==(aggregate?0:128),"protocol unified segmented authentication");
+ Access::check(c,0,128);Access::check(c,1,16);
+ need(std::string(Access::plan(c,0).reason)==(file?"FROZEN_ROOT_FILE":"FROZEN_ROOT_RAM"),"protocol RAM/file frozen");
+}
 }
 void directRunDifferential(){
  auto check=[](std::size_t memory){
@@ -347,4 +380,4 @@ void directRunDifferential(){
  check(1<<20);
  check(640);
 }
-int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file PROOF");bool p=std::string(argv[1])=="prove";fs::Binding binding{"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);protocol(*io,std::string(argv[2])=="file");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";fs::Binding binding{"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

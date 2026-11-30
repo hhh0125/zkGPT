@@ -49,11 +49,44 @@ PublicEntries trustedPublicEntries(const R7Statement&s,const R7Context&context){
 using namespace zkgpt::r7;using namespace oneblock;using namespace crypto;namespace r6=zkgpt::r6;namespace r2=zkgpt::r2;
 namespace {
 #ifdef R7_FS_FULL12
-constexpr auto liveSuite=zkgpt::r7::fs::singleFull12Suite;
+constexpr auto serialSuite=zkgpt::r7::fs::singleFull12Suite;
 #else
-constexpr auto liveSuite=zkgpt::r7::fs::singleSuite;
+constexpr auto serialSuite=zkgpt::r7::fs::singleSuite;
 #endif
 constexpr auto coverageAccepted=zkgpt::r7::fs::verifiedStatus;
+
+#ifdef R7_FS_FULL12
+SqueezeMode squeezeConfiguration(){
+ const auto* option=std::getenv("ZKGPT_CIRCUIT_SQUEEZE");
+ if(!option || std::string_view(option)=="full")return SqueezeMode::full;
+ const std::string_view value(option);
+ if(value=="serial")return SqueezeMode::serial;
+ if(value=="ordinary")return SqueezeMode::ordinary;
+ if(value=="matrix")return SqueezeMode::matrix;
+ throw std::runtime_error("Unknown ZKGPT_CIRCUIT_SQUEEZE mode");
+}
+void applySqueezeCoverage(Coverage&coverage,const CircuitSqueezePlan&plan){
+ std::set<std::string> canonical;
+ for(const auto&node:plan.layers){
+  if(node.matrix)continue;
+  for(unsigned port:{0u,1u}){
+   if(!node.master_size[port])continue;
+   for(const auto&member:node.members)
+    canonical.insert("gkr/layer/"+std::to_string(member.canonical)+"/terminal/"+(port?"v":"u")+"/0");
+   coverage.required.push_back({squeezedTerminalId(node.id,port),"GKR_MASTER_TERMINAL",hex(plan.digest),
+                                node.master_size[port],0});
+  }
+ }
+ const auto oldCount=coverage.required.size();
+ coverage.required.erase(std::remove_if(coverage.required.begin(),coverage.required.end(),
+  [&](const auto&item){return canonical.count(item.id)!=0;}),coverage.required.end());
+ need(oldCount-coverage.required.size()==canonical.size(),"Squeezed canonical terminal coverage");
+ coverage.native_terminals=std::count_if(coverage.required.begin(),coverage.required.end(),
+  [](const auto&item){return item.family=="GKR_MASTER_TERMINAL";});
+ coverage.required.push_back({"gkr/squeeze/plan","GKR_SQUEEZE_PLAN",hex(plan.digest),plan.layers.size(),0});
+}
+#endif
+
 int fd(const char*n){auto p=std::getenv(n);need(p && *p,"Oneblock missing independent FD");return std::stoi(p);}
 Bytes publicStatement(int f){struct stat st{};auto flags=fcntl(f,F_GETFL);need(f>2 && fstat(f,&st)==0 && S_ISREG(st.st_mode) && st.st_uid==getuid() && st.st_size>0 && std::uint64_t(st.st_size)<=R7Wire::maxStatementBytes && flags>=0 && (flags&O_ACCMODE)==O_RDONLY,"Oneblock independent public statement FD invalid");Bytes b(st.st_size);std::size_t at=0;while(at<b.size()){auto n=pread(f,b.data()+at,b.size()-at,at);if(n<0 && errno==EINTR)continue;need(n>0,"Oneblock public statement read");at+=n;}return b;}
 void output(int f,const std::string&s){std::size_t at=0;while(at<s.size()){auto n=::write(f,s.data()+at,s.size()-at);need(n>0,"Oneblock result write");at+=n;}}
@@ -126,10 +159,12 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
 #ifndef R7_FS_FULL12
  alarm(21600);
 #endif
- native_masked::ScopedMode native_mode(native_masked::configuredMode());
+ native_masked::validateConfiguration();
+#ifdef R7_FS_FULL12
+ const auto squeezeMode=squeezeConfiguration();
+#endif
  masked::ScopedMode lasso_mode(masked::configuredMode());
- need(!masked::singleEnabled() || native_masked::enabled(),"combined masking requires Native masked mode");
- std::cerr<<"SUMCHECK_MODES {\"native_masked\":"<<(native_masked::enabled()?"true":"false")<<",\"lasso_masked\":"<<(masked::singleEnabled()?"true":"false")<<"}\n";
+ std::cerr<<"SUMCHECK_MODES {\"native_masked\":true,\"lasso_masked\":"<<(masked::singleEnabled()?"true":"false")<<"}\n";
  r1::init();auto started=PhaseClock::now();
  phaseDetail("startup","process-and-field-initialization",phaseSeconds(startup));
  auto publicArtifactStart=PhaseClock::now();
@@ -148,6 +183,17 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
  phaseDetail("startup","public-artifacts",phaseSeconds(publicArtifactStart));
  auto startupPhase=PhaseClock::now();
  auto plan=discover(*publicArtifacts,!isP);auto&ctx=plan.context;
+ std::optional<CircuitSqueezePlan> squeeze;
+ auto liveSuite=serialSuite;
+#ifdef R7_FS_FULL12
+ if(squeezeMode!=SqueezeMode::serial){
+  const auto squeezeStarted=PhaseClock::now();
+  squeeze=buildSqueezePlan(publicArtifacts->graph(),ctx.plan.shape.sequence_length,squeezeMode);
+  applySqueezeCoverage(plan,*squeeze);
+  liveSuite=masked::singleEnabled()?fs::squeezeAllMaskedFull12Suite:fs::squeezeFull12Suite;
+  phaseDetail("startup","squeeze-plan",phaseSeconds(squeezeStarted));
+ }
+#endif
  phaseDetail("startup","public-plan-discovery",phaseSeconds(startupPhase));
  startupPhase=PhaseClock::now();
  auto layout=classified::makeCategoryLayout(ctx,*publicArtifacts);
@@ -180,9 +226,13 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
  startupPhase=PhaseClock::now();
  const auto coverage_id=identity(plan);
  Writer instance;instance.text(liveSuite);instance.text(coverage_id);instance.text(layout_id);
+ if(squeeze){
+  instance.number(static_cast<unsigned>(squeeze->mode));
+  instance.raw(Bytes(squeeze->digest.begin(),squeeze->digest.end()));
+ }
  instance.text(classified::unifiedInputIdentity(layout,s.x));
  instance.text(single::modelScope);instance.raw(single::descriptor(classified::singlePlan(layout,s.x)));
-instance.raw(statement_bytes);if(native_masked::enabled())instance.text(native_masked::suite);if(masked::singleEnabled())instance.text(masked::suite);
+instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::singleEnabled())instance.text(masked::suite);
  phaseDetail("startup","instance-and-layout-descriptor",phaseSeconds(startupPhase));
  startupPhase=PhaseClock::now();
  auto generatorId=fs::generatorIdentity({},true);
@@ -190,9 +240,10 @@ instance.raw(statement_bytes);if(native_masked::enabled())instance.text(native_m
  startupPhase=PhaseClock::now();
  fs::Binding fsBinding{
 #ifdef R7_FS_FULL12
- masked::singleEnabled()?"Full12AllMasked":native_masked::enabled()?"Full12NativeMasked":"Full12SingleHyrax",
+ squeeze?(masked::singleEnabled()?"Full12SqueezedAllMasked":"Full12Squeezed"):
+          (masked::singleEnabled()?"Full12AllMasked":"Full12NativeMasked"),
 #else
- masked::singleEnabled()?"OneblockAllMasked":native_masked::enabled()?"OneblockNativeMasked":"OneblockSingleHyrax",
+ masked::singleEnabled()?"OneblockAllMasked":"OneblockNativeMasked",
 #endif
  argv[3],std::move(generatorId),instance.b};
 #ifdef R7_COMPLETE_VERIFIER
