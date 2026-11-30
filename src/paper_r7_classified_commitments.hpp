@@ -82,6 +82,7 @@ class Commitments {
    }return groups;
   }
  };
+ class CategoryWeightGroups;
  class CategoryKernelPlan;
  struct Authentication {
  using Run=mapping::Run;
