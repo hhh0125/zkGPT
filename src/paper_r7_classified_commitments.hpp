@@ -8,6 +8,21 @@
 namespace zkgpt::r7::oneblock::unified::detail {class Workers;}
 namespace zkgpt::r7::oneblock::classified {
 class StaticBaseMap;class StaticSourceMap;
+// A session-local view of the canonical vectors in packed MLE order.
+class SegmentedTerminalMapping {
+ public:
+  using Indices = std::vector<std::uint32_t>;
+  struct Segment { const Indices* indices; std::size_t begin; };
+  SegmentedTerminalMapping(std::vector<const Indices*> segments,
+                           std::size_t actual, std::size_t padded);
+  std::uint32_t at(std::size_t slot) const;
+  const std::vector<Segment>& segments() const { return segments_; }
+  std::size_t actual() const { return actual_; }
+  std::size_t padded() const { return padded_; }
+ private:
+  std::vector<Segment> segments_;
+  std::size_t actual_, padded_;
+};
 struct Claim {std::string id,map_id;Hidden value;std::vector<Fr>point;std::size_t padded=0;std::function<Located(std::size_t)>map;int only_root=-1;Digest map_digest{};bool static_locator=false;};
 struct Root {
  RootSpec spec;VectorPC pc;std::optional<VectorSecret>secret;Value value;
@@ -124,7 +139,8 @@ class Commitments {
  // Prepares immutable public mappings without reading a query or touching IO.
  // Terminal vectors belong to the live independently constructed circuit.
  using TerminalMapping = std::pair<const std::vector<std::uint32_t>*,std::size_t>;
- void prepareStaticMappings(const std::vector<TerminalMapping>&);
+ void prepareStaticMappings(const std::vector<TerminalMapping>&,
+                            const std::vector<const SegmentedTerminalMapping*>& = {});
  // index is a verifier-local authoritative rule, never a prover-supplied map.
  // Category freezes its consumed result immediately, then releases the callback.
  void deferBase(const std::string&,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>,const Hidden&,const std::vector<Fr>&);
@@ -135,6 +151,9 @@ class Commitments {
  // the packed MLE order, followed by the existing structural zero tail.
  void deferSqueezedNativeTerminal(const std::string&,const std::vector<const std::vector<std::uint32_t>*>&,
                                   std::size_t padded,const Hidden&,const std::vector<Fr>&);
+ // Both the descriptor and its borrowed vectors must survive authentication.
+ void deferSqueezedNativeTerminal(const std::string&,const SegmentedTerminalMapping&,
+                                  const Hidden&,const std::vector<Fr>&);
  // Protocol1(6),(7) candidate; real Oneblock replacement gate passed.
  void authenticateUnifiedInput(const std::vector<Fr>&public_x);
  bool authenticated()const{return authenticated_;}

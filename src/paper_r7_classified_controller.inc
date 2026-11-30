@@ -62,17 +62,30 @@
   else pendingHolder.emplace(runHiddenGKR(io,*graph,arithmetic,ctx.plan.shape.sequence_length,rng));
  });
  auto&pending=*pendingHolder;
+ std::vector<std::optional<classified::SegmentedTerminalMapping>> segmented(pending.terminals.size());
  timed("static-mapping-prefreeze",[&]{
   std::vector<classified::Commitments::TerminalMapping> mappings;
   mappings.reserve(pending.terminals.size());
-  for(const auto&t:pending.terminals){
-   if(!t.canonical_members.empty())continue;
+  std::vector<const classified::SegmentedTerminalMapping*> segmentedMappings;
+  for(std::size_t i=0;i<pending.terminals.size();++i){
+   const auto&t=pending.terminals[i];
+   if(!t.canonical_members.empty()){
+    std::vector<const std::vector<std::uint32_t>*> segments;
+    segments.reserve(t.canonical_members.size());
+    for(u32 member:t.canonical_members){
+     const auto&layer=terminalGraph.circuit.at(member);
+     segments.push_back(t.port?&layer.ori_id_v:&layer.ori_id_u);
+    }
+    segmented[i].emplace(std::move(segments),t.actual,t.padded);
+    segmentedMappings.push_back(&*segmented[i]);
+    continue;
+   }
    const auto&layer=terminalGraph.circuit.at(t.layer);
    const auto&indices=t.port?layer.ori_id_v:layer.ori_id_u;
    need(indices.size()==t.actual,"classified native terminal source shape");
    mappings.emplace_back(&indices,t.padded);
   }
-  pcs.prepareStaticMappings(mappings);
+  pcs.prepareStaticMappings(mappings,segmentedMappings);
  });
  std::set<std::string>objects,terminals;std::vector<VectorOracle>sources;
  timed("release-native-values-and-build-source-views",[&]{
@@ -89,8 +102,9 @@
  VectorFactory factory=[&](IO&live,std::string id,std::size_t,std::size_t,Value){need(&live==&io && objects.insert(id).second,"classified duplicate/foreign prepared view");return pcs.view(id);};
  timed("native-Range-Exp-Lasso-Memory-Product",[&]{for(auto&r:ctx.plan.ranges)hiddenRange(io,sources.at(r.child),r.bits,factory,rng,"r7/"+r.id,true);for(auto&e:ctx.plan.exps)hiddenExp(io,sources.at(e.index_child),sources.at(e.value_child),e.profile,factory,rng,"r7/"+e.id,true);});
  timed("register-native-GKR-terminal-claims",[&]{
- for(auto&t:pending.terminals){
-  if(t.canonical_members.empty()){
+ for(std::size_t i=0;i<pending.terminals.size();++i){
+  const auto&t=pending.terminals[i];
+  if(!segmented[i]){
    const auto&l=terminalGraph.circuit.at(t.layer);
    const auto&indices=t.port?l.ori_id_v:l.ori_id_u;
    auto id="gkr/layer/"+std::to_string(t.layer)+"/terminal/"+(t.port?"v":"u")+"/"+std::to_string(t.matrix_point);
@@ -98,17 +112,9 @@
    need(indices.size()==t.actual,"classified native terminal source shape");
    pcs.deferNativeTerminal(id,indices,t.padded,t.value,t.point);
   }else{
-   std::vector<const std::vector<std::uint32_t>*> segments;
-   std::size_t actual=0;
-   for(u32 member:t.canonical_members){
-    const auto&layer=terminalGraph.circuit.at(member);
-    const auto&indices=t.port?layer.ori_id_v:layer.ori_id_u;
-    segments.push_back(&indices);
-    actual+=indices.size();
-   }
-   need(!t.relation_id.empty() && terminals.insert(t.relation_id).second && actual==t.actual,
+   need(!t.relation_id.empty() && terminals.insert(t.relation_id).second,
         "classified malformed squeezed terminal");
-   pcs.deferSqueezedNativeTerminal(t.relation_id,segments,t.padded,t.value,t.point);
+   pcs.deferSqueezedNativeTerminal(t.relation_id,*segmented[i],t.value,t.point);
   }
  }
  std::set<std::string>requiredTerminals;for(auto&r:plan.required)if(r.family=="GKR_MASTER_TERMINAL")requiredTerminals.insert(r.id);need(terminals==requiredTerminals,"classified native terminal omission/substitution");

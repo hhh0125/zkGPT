@@ -23,6 +23,11 @@ struct AuthenticationTestAccess {
  static void expandFixtureRoot(Commitments&c,std::size_t n){need(c.claims_.empty(),"synthetic K bounds before claims");c.roots_.at(0).spec.actual=n;}
  static std::optional<Fr>endpoint(Commitments&c,const std::vector<Fr>&q,const std::vector<Fr>&rho,bool profitable){return c.categoryKernelEndpoint(q,rho,*c.category_auth_,profitable);}
  static void check(Commitments&c,std::size_t i,std::size_t n){const auto&p=c.category_auth_->claims.at(i);need(p.plan().frozen && p.ready && p.callback_calls==n && p.full_scans==1 && !c.claims_.at(i).map,"test single scan and released callback");}
+ static void checkPrefrozen(Commitments&c,std::size_t i){
+  const auto&p=c.category_auth_->claims.at(i);
+  need(p.ready && p.plan().frozen && !p.callback_calls && !p.full_scans && !c.claims_.at(i).map,
+       "segmented registration must use its prefrozen mapping");
+ }
  static void invalidate(Commitments&c){c.category_auth_->claims[0].mapping.reset();}
  static void wrongSession(Commitments&c){c.category_auth_->session="other";}
 };
@@ -326,21 +331,118 @@ void squeezedMappingDifferential() {
  need(Access::digest(*f.c,0)==Access::digest(*f.c,1),"Squeezed mapping freeze digest differs");
  std::cout<<"PASS segmented mapping coefficients, PublicX bias, repeats and zero padding\n";
 }
-void protocol(fs::FsIO&io,bool file,bool aggregate=false){auto l=layout();cl::Prepared prepared;OSRandom rng;std::vector<Fr>x;for(unsigned j=0;j<13;++j)x.emplace_back(j+1);cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);c.constrainBaseTails();Access::budget(c,file?480:1u<<20,4u<<20);
- auto point=std::vector<Fr>(7,Fr(2));auto w=r1::weights(point);Fr value=0;for(std::size_t j=0;j<128;++j)value+=w[j]*Fr((j*17+j*j)%39+1);
+void segmentedPrefreeze(bool includeCanonical=false){
+ Fixture f;
+ std::vector<u32> first,second,flat;
+ for(std::size_t i=0;i<123;++i){
+  const auto coordinate=i<29?i:(i<69?38-i%39:(i*17+i*i)%39);
+  flat.push_back(coordinate);
+  (i<71?first:second).push_back(coordinate);
+ }
+ using Mapping=cl::SegmentedTerminalMapping;
+ const Mapping packed({&first,&second},123,128);
+ const Mapping alias({&first,&second},123,128);
+ const Mapping reversed({&second,&first},123,128);
+ const std::vector<u32> reversedFlat=[&]{
+  auto indices=second;
+  indices.insert(indices.end(),first.begin(),first.end());
+  return indices;
+ }();
+ const Mapping single({&flat},123,128);
+ const std::vector<Fr> q(7,Fr(3));
+ const auto h=oneblock::publicHidden(f.io,"segmented-prefreeze-test",Fr(0));
+ const std::vector<cl::Commitments::TerminalMapping> canonical =
+    includeCanonical?std::vector<cl::Commitments::TerminalMapping>{{&flat,128}}:
+                     std::vector<cl::Commitments::TerminalMapping>{};
+ f.c->prepareStaticMappings(canonical,{&packed,&alias,&reversed,&single});
+ f.c->deferNativeTerminal("flat",flat,128,h,q);
+ f.c->deferSqueezedNativeTerminal("packed",packed,h,q);
+ f.c->deferSqueezedNativeTerminal("alias",alias,h,std::vector<Fr>(7,Fr(5)));
+ f.c->deferSqueezedNativeTerminal("reversed",reversed,h,q);
+ f.c->deferSqueezedNativeTerminal("single",single,h,q);
+ f.c->deferSqueezedNativeTerminal("reference",{&first,&second},128,h,q);
+ f.c->deferBase("reversed-reference",reversedFlat.size(),128,
+                [&reversedFlat](std::size_t slot){return reversedFlat.at(slot);},h,q);
+ for(unsigned i=includeCanonical?0:1;i<5;++i)Access::checkPrefrozen(*f.c,i);
+ for(auto i:{1,2,4}){
+  need(Access::shared(*f.c,includeCanonical?0:1,i),"equivalent segmented template was not reused");
+  need(Access::digest(*f.c,i)==Access::digest(*f.c,5),"segmented MapHash changed");
+  need(Access::bias(*f.c,i)==Access::bias(*f.c,5),"segmented public bias changed");
+ }
+ need(!Access::shared(*f.c,1,3) && Access::digest(*f.c,1)!=Access::digest(*f.c,3),
+      "segment order is not covered");
+ need(Access::digest(*f.c,3)==Access::digest(*f.c,6),
+      "fresh reversed segmented template must hash exactly like the scalar callback");
+ for(unsigned root=0;root<3;++root){
+  const std::vector<Fr> reversedOnly{Fr(0),Fr(0),Fr(0),Fr(1),Fr(0),Fr(0),Fr(0)};
+  const std::vector<Fr> reversedReferenceOnly{Fr(0),Fr(0),Fr(0),Fr(0),Fr(0),Fr(0),Fr(1)};
+  need(Access::k(*f.c,root,reversedOnly)==Access::k(*f.c,root,reversedReferenceOnly),
+       "fresh segmented template signed-stride/zero-tail PublicK differs");
+ }
+ for(unsigned root=0;root<3;++root)
+  need(Access::k(*f.c,root,{Fr(0),Fr(1),Fr(0),Fr(0),Fr(0),Fr(0),Fr(0)})==
+       Access::k(*f.c,root,{Fr(0),Fr(0),Fr(0),Fr(0),Fr(0),Fr(1),Fr(0)}),
+       "prefrozen segmented PublicK differs");
+ need(Access::k(*f.c,0,{Fr(0),Fr(1),Fr(0),Fr(0),Fr(0),Fr(0),Fr(0)})!=
+      Access::k(*f.c,0,{Fr(0),Fr(0),Fr(1),Fr(0),Fr(0),Fr(0),Fr(0)}),
+      "template reuse also reused query weights");
+}
+void segmentedGuards(){
+ using Mapping=cl::SegmentedTerminalMapping;
+ const std::vector<u32> empty, good{0,1}, invalid{39};
+ rejects([&]{Mapping emptyDomain({},0,1);},"mapping shape");
+ rejects([&]{Mapping notPowerOfTwo({&good},2,3);},"mapping shape");
+ rejects([&]{Mapping tooLarge({&good},2,std::size_t(-1));},"mapping shape");
+ rejects([&]{Mapping null({nullptr},1,1);},"segment bounds");
+ rejects([&]{Mapping emptySegment({&good,&empty},2,2);},"segment bounds");
+ rejects([&]{Mapping overlap({&good,&good},3,4);},"segment bounds");
+ rejects([&]{Mapping incomplete({&good},3,4);},"segment coverage");
+ const Mapping repeated({&good,&good},4,4);
+ need(repeated.at(0)==repeated.at(2),"identical indices in separate segments must survive");
+ rejects([&]{repeated.at(4);},"coordinate bounds");
+ Fixture f;
+ const Mapping outside({&invalid},1,1);
+ rejects([&]{f.c->prepareStaticMappings({},{&outside});},"bounds");
+}
+void segmentedLifecycle(){
+ Fixture f;
+ const std::vector<Fr> q(3,Fr(3));
+ const auto h=oneblock::publicHidden(f.io,"segmented-lifecycle-test",Fr(0));
+ {
+  const std::vector<u32> first{2,1,0},second{15,12,1};
+  const cl::SegmentedTerminalMapping mapping({&first,&second},6,8);
+  f.c->prepareStaticMappings({},{&mapping});
+  f.c->deferSqueezedNativeTerminal("packed",mapping,h,q);
+  Access::checkPrefrozen(*f.c,0);
+ }
+ const auto weights=r1::weights(q);
+ auto k=Access::k(*f.c,0,{Fr(1)});
+ need(k[1]==weights[1]+weights[5],"released descriptor changed repeated coefficients");
+ Access::wrongSession(*f.c);
+ rejects([&]{Access::bias(*f.c,0);},"cross-session");
+}
+void protocol(fs::FsIO&io,bool file,bool aggregate=false,bool prefreeze=false){auto l=layout();cl::Prepared prepared;OSRandom rng;std::vector<Fr>x;for(unsigned j=0;j<13;++j)x.emplace_back(j+1);cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);c.constrainBaseTails();Access::budget(c,file?480:1u<<20,4u<<20);
+ const std::size_t actual=aggregate || prefreeze?123:128;
+ auto point=std::vector<Fr>(7,Fr(2));auto w=r1::weights(point);Fr value=0;for(std::size_t j=0;j<actual;++j)value+=w[j]*Fr((j*17+j*j)%39+1);
  auto h=oneblock::exchangeHidden(io,"claim/evaluation",value,io.prover()?&rng:nullptr);
  std::size_t calls=0;
  std::vector<u32> first,second;
- if(aggregate) {
-  for(std::size_t j=0;j<128;++j)(j<71?first:second).push_back((j*17+j*j)%39);
-  c.deferSqueezedNativeTerminal("claim",{&first,&second},128,h,point);
+ std::optional<cl::SegmentedTerminalMapping> segmented;
+ if(aggregate || prefreeze) {
+  for(std::size_t j=0;j<actual;++j)(j<71?first:second).push_back((j*17+j*j)%39);
+  if(prefreeze){
+   segmented.emplace(std::vector<const std::vector<u32>*>{&first,&second},actual,128);
+   c.prepareStaticMappings({},{&*segmented});
+   c.deferSqueezedNativeTerminal("claim",*segmented,h,point);
+  }else c.deferSqueezedNativeTerminal("claim",{&first,&second},128,h,point);
  } else {
   c.deferBase("claim",128,128,[&](std::size_t j){++calls;return (j*17+j*j)%39;},h,point);
   need(calls==128,"protocol mapping initial scan");
  }
  c.authenticateUnifiedInput(x);
- need(c.authenticated() && c.logicalCommitments()==1 && calls==(aggregate?0:128),"protocol unified segmented authentication");
- Access::check(c,0,128);Access::check(c,1,16);
+ need(c.authenticated() && c.logicalCommitments()==1 && calls==((aggregate || prefreeze)?0:128),"protocol unified segmented authentication");
+ if(prefreeze)Access::checkPrefrozen(c,0);else Access::check(c,0,128);
+ Access::check(c,1,16);
  need(std::string(Access::plan(c,0).reason)==(file?"FROZEN_ROOT_FILE":"FROZEN_ROOT_RAM"),"protocol RAM/file frozen");
 }
 }
@@ -380,4 +482,4 @@ void directRunDifferential(){
  check(1<<20);
  check(640);
 }
-int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";fs::Binding binding{"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="segmented-prefreeze"){segmentedPrefreeze();return 0;}if(std::string(argv[1])=="segmented-template-reuse"){segmentedPrefreeze(true);return 0;}if(std::string(argv[1])=="segmented-guards"){segmentedGuards();return 0;}if(std::string(argv[1])=="segmented-lifecycle"){segmentedLifecycle();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";fs::Binding binding{"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate",std::string(argv[2])=="segmented");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

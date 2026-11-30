@@ -77,6 +77,24 @@ class MapHash {
    if(metrics_)metrics_->map_bias_reuses+=n;
   }
  }
+ // Native index vectors and their structural tail have canonical zero bias.
+ void appendZeroBiasSpan(const Located&l,std::size_t count,std::int64_t stride){
+  std::array<unsigned char,map_record_bytes>record{};
+  record[0]=l.constant?1:0;
+  putMapIndex(record.data()+1,l.coordinate.root);
+  auto index=std::int64_t(l.coordinate.index);
+  for(;count;){
+   if(used_+map_record_bytes>buffer_.size())flush();
+   const auto n=std::min(count,(buffer_.size()-used_)/map_record_bytes);
+   auto*out=buffer_.data()+used_;
+   for(std::size_t j=0;j<n;++j,out+=map_record_bytes,index+=stride){
+    std::memcpy(out,record.data(),record.size());
+    putMapIndex(out+5,std::uint32_t(index));
+   }
+   used_+=map_record_bytes*n;
+   count-=n;
+  }
+ }
  Digest finish(){flush();Digest d{};unsigned n=0;need(EVP_DigestFinal_ex(ctx_.get(),d.data(),&n)==1 && n==32,"classified map digest end");return d;}
 };
 
@@ -90,35 +108,66 @@ struct MappingDescriptor {
  int only_root;
  std::size_t bias_runs=0;
  const std::string*view_id=nullptr;
+ const SegmentedTerminalMapping*segmented=nullptr;
+};
+
+struct MappingSpan : StaticSourceMap::Run {
+ std::int64_t stride=1;
 };
 
 class MappingSpans {
  const MappingDescriptor&descriptor_;
  const StaticBaseMap&base_;
- std::size_t next_=0,source_run_=0;
+ std::size_t next_=0,source_run_=0,segment_=0;
  public:
  MappingSpans(const MappingDescriptor&descriptor,const StaticBaseMap&base):descriptor_(descriptor),base_(base){}
- bool next(StaticSourceMap::Run&run){
+ bool next(MappingSpan&run){
   if(next_==descriptor_.padded)return false;
+  run.stride=1;
   if(descriptor_.source){
-   run=descriptor_.source->runs().at(source_run_++);
+   static_cast<StaticSourceMap::Run&>(run)=descriptor_.source->runs().at(source_run_++);
   }else{
-   const auto&indices=*descriptor_.terminal;
-   if(next_>=indices.size()){
-    run={next_,descriptor_.padded-next_,{{},Fr(0),true}};
+   const auto*indices=descriptor_.terminal;
+   std::size_t local=next_;
+   if(const auto*segmented=descriptor_.segmented){
+    if(next_<segmented->actual()){
+     const auto&segments=segmented->segments();
+     if(segment_+1<segments.size() && next_==segments[segment_+1].begin)++segment_;
+     const auto&segment=segments[segment_];
+     local=next_-segment.begin;
+     indices=segment.indices;
+    }
+   }
+   if(!indices || local>=indices->size()){
+    static_cast<StaticSourceMap::Run&>(run)={next_,descriptor_.padded-next_,{{},Fr(0),true}};
+    run.stride=0;
    }else{
-    const auto first=indices[next_];
-    const auto&pieces=base_.runs();
-    auto it=std::upper_bound(pieces.begin(),pieces.end(),first,
-      [](std::size_t at,const Piece&piece){return at<piece.begin;});
-    need(it!=pieces.begin(),"classified direct terminal prefix");
-    const auto&piece=*--it;
+    const auto first=(*indices)[local];
+    const auto&piece=base_.pieceAt(first);
     const auto offset=first-piece.begin;
-    need(offset<piece.count,"classified direct terminal coordinate");
-    const auto limit=std::min(indices.size()-next_,piece.count-offset);
     std::size_t count=1;
-    while(count<limit && indices[next_+count]==std::size_t(first)+count)++count;
-    run={next_,count,{{piece.start.root,std::uint32_t(piece.start.index+offset)},Fr(0),false}};
+    if(descriptor_.segmented){
+     const auto remaining=indices->size()-local;
+     const auto limit=std::int64_t(piece.begin+piece.count);
+     const auto lower=std::int64_t(piece.begin);
+     if(remaining>1){
+      const auto second=std::int64_t((*indices)[local+1]);
+      if(second>=lower && second<limit){
+       run.stride=second-first;
+       count=2;
+       auto expected=second+run.stride;
+       while(count<remaining && expected>=lower && expected<limit && (*indices)[local+count]==expected){
+        ++count;
+        expected+=run.stride;
+       }
+      }
+     }
+    }else{
+     const auto limit=std::min(indices->size()-local,piece.count-offset);
+     while(count<limit && (*indices)[local+count]==std::size_t(first)+count)++count;
+    }
+    static_cast<StaticSourceMap::Run&>(run)=
+     {next_,count,{{piece.start.root,std::uint32_t(piece.start.index+offset)},Fr(0),false}};
    }
   }
   need(run.begin==next_ && run.count && run.count<=descriptor_.padded-next_,"classified direct map coverage");
@@ -132,8 +181,10 @@ CandidateKey candidateKey(const MappingDescriptor&d,const StaticBaseMap&base){
  CandidateKey key{d.padded,std::uint64_t(d.only_root)};
  for(std::size_t i=2;i<key.size();++i){
   const auto j=(d.padded-1)*(i-2)/(key.size()-3);
-  auto loc=d.source?d.source->at(j):
-   j<d.terminal->size()?Located{base.at((*d.terminal)[j]),Fr(0),false}:Located{{},Fr(0),true};
+  Located loc{{},Fr(0),true};
+  if(d.source)loc=d.source->at(j);
+  else if(d.segmented && j<d.segmented->actual())loc={base.at(d.segmented->at(j)),Fr(0),false};
+  else if(d.terminal && j<d.terminal->size())loc={base.at((*d.terminal)[j]),Fr(0),false};
   key[i]=loc.constant?std::uint64_t(-1):(std::uint64_t(loc.coordinate.root)<<32)|loc.coordinate.index;
  }
  return key;
@@ -142,17 +193,29 @@ CandidateKey candidateKey(const MappingDescriptor&d,const StaticBaseMap&base){
 bool sameMapping(const MappingDescriptor&a,const MappingDescriptor&b,const StaticBaseMap&base){
  if(a.padded!=b.padded || a.only_root!=b.only_root)return false;
  if(a.terminal && b.terminal && *a.terminal==*b.terminal)return true;
+ if(a.segmented && b.segmented && a.segmented->actual()==b.segmented->actual()){
+  const auto& left=a.segmented->segments();
+  const auto& right=b.segmented->segments();
+  if(left.size()==right.size() &&
+     std::equal(left.begin(),left.end(),right.begin(),[](const auto& x,const auto& y){
+      return x.begin==y.begin && x.indices==y.indices;
+     }))return true;
+ }
  MappingSpans left(a,base),right(b,base);
- StaticSourceMap::Run x,y;
+ MappingSpan x,y;
  left.next(x);right.next(y);
  std::size_t j=0;
  while(j<a.padded){
   const auto&xl=x.first;
   const auto&yl=y.first;
   if(xl.constant!=yl.constant || xl.bias!=yl.bias || xl.coordinate.root!=yl.coordinate.root)return false;
-  if(xl.constant ? xl.coordinate.index!=yl.coordinate.index :
-     std::uint64_t(xl.coordinate.index)+j-x.begin!=std::uint64_t(yl.coordinate.index)+j-y.begin)return false;
-  j=std::min(x.begin+x.count,y.begin+y.count);
+  const auto end=std::min(x.begin+x.count,y.begin+y.count);
+  if(xl.constant){
+   if(xl.coordinate.index!=yl.coordinate.index)return false;
+  }else if(std::int64_t(xl.coordinate.index)+std::int64_t(j-x.begin)*x.stride!=
+           std::int64_t(yl.coordinate.index)+std::int64_t(j-y.begin)*y.stride ||
+           (end-j>1 && x.stride!=y.stride))return false;
+  j=end;
   if(j==x.begin+x.count)left.next(x);
   if(j==y.begin+y.count)right.next(y);
  }
@@ -182,7 +245,30 @@ bool Commitments::usesBaseCoordinates(const Claim&c)const{
  // baseCoordinate lookup for each nonconstant location. Custom test maps do not.
  auto it=layout_.views.find(c.map_id);return c.map_id.rfind("native-base/",0)==0 || (it!=layout_.views.end() && it->second.mapped);
 }
-void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&terminals){
+SegmentedTerminalMapping::SegmentedTerminalMapping(std::vector<const Indices*> indices,
+                                                       std::size_t actual,std::size_t padded)
+ :actual_(actual),padded_(padded){
+ need(actual && actual<=padded && padded<=r1::kMaxVector && !(padded&(padded-1)),
+      "Squeezed terminal mapping shape");
+ segments_.reserve(indices.size());
+ std::size_t begin=0;
+ for(const auto* source:indices){
+  need(source && !source->empty() && source->size()<=actual-begin,
+       "Squeezed terminal segment bounds");
+  segments_.push_back({source,begin});
+  begin+=source->size();
+ }
+ need(begin==actual,"Squeezed terminal segment coverage");
+}
+std::uint32_t SegmentedTerminalMapping::at(std::size_t slot)const{
+ need(slot<actual_,"Squeezed terminal coordinate bounds");
+ const auto end=std::upper_bound(segments_.begin(),segments_.end(),slot,
+      [](std::size_t at,const Segment& segment){return at<segment.begin;});
+ const auto&segment=*std::prev(end);
+ return segment.indices->at(slot-segment.begin);
+}
+void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&terminals,
+                                         const std::vector<const SegmentedTerminalMapping*>&segmented){
  if(!layout_.category_mode || !static_source_enabled_ || serialMapReference() || !single_public_coordinates_.empty())return;
  const auto start=Clock::now();
  need(!category_failed_ && sealed_ && tails_constrained_ && !authenticated_ &&
@@ -198,7 +284,7 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
  try{
   const auto base=staticBase();
   std::vector<MappingDescriptor>descriptors;
-  descriptors.reserve(layout_.views.size()+terminals.size());
+  descriptors.reserve(layout_.views.size()+terminals.size()+segmented.size());
   std::size_t bias_allowed=Authentication::bias_budget-auth.bias_bytes;
   for(const auto&[id,view]:layout_.views){
    if(!view.mapped && view.pieces.empty())continue;
@@ -226,6 +312,12 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    need(seen->second==padded,"category static terminal descriptor shape");
    if(!inserted || auth.templates.count(indices))continue;
    descriptors.push_back({indices,nullptr,indices,padded,-1});
+  }
+  for(const auto*terminal:segmented){
+   need(terminal,"category null segmented terminal mapping");
+   const auto [seen,inserted]=seen_terminals.emplace(terminal,terminal->padded());
+   if(!inserted || auth.templates.count(terminal))continue;
+   descriptors.push_back({terminal,nullptr,nullptr,terminal->padded(),-1,0,nullptr,terminal});
   }
   const auto describe_end=Clock::now();
   std::map<CandidateKey,std::vector<std::size_t>>candidates;
@@ -283,7 +375,7 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    mapping::Builder builder(*value,auth.store,budget,roots_.size());
    MapHash digest(&out.metrics,mapping_buffer_bytes);
    MappingSpans spans(d,*base);
-   StaticSourceMap::Run run;
+   MappingSpan run;
    const auto fail=[&]{
     return std::runtime_error(std::string("category mapping freeze failed: ")+value->reason);
    };
@@ -292,30 +384,37 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
     const auto&loc=run.first;
     if(!loc.constant){
      const auto actual=roots_.at(loc.coordinate.root).spec.actual;
-     need(loc.coordinate.index<actual && run.count<=actual-loc.coordinate.index,"classified direct map span bounds");
+     const auto last=std::int64_t(loc.coordinate.index)+std::int64_t(run.count-1)*run.stride;
+     need(loc.coordinate.index<actual && last>=0 && std::uint64_t(last)<actual,"classified direct map span bounds");
     }
     if(d.only_root>=0)need(!loc.constant && loc.bias.isZero() && loc.coordinate.root==std::size_t(d.only_root),"classified invalid root-only map hint");
-    const auto encode_start=Clock::now();
-    digest.appendContiguous(loc,run.count);
-    out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-encode_start).count();
-    if(!loc.bias.isZero()){
+    if(d.segmented){
+     digest.appendZeroBiasSpan(loc,run.count,run.stride);
+    }else{
+     const auto encode_start=Clock::now();
+     digest.appendContiguous(loc,run.count);
+     out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-encode_start).count();
+    }
+    if(d.source && !loc.bias.isZero()){
      auto&bias=value->bias_runs;
      if(!bias.empty() && bias.back().begin+bias.back().count==run.begin && bias.back().value==loc.bias)
       bias.back().count+=run.count;
      else bias.push_back({run.begin,run.count,loc.bias});
     }
     if(!loc.constant){
-     builder.appendContiguous(run.begin,run.count,loc.coordinate);
+     builder.appendStrided(run.begin,run.count,loc.coordinate,run.stride);
      if(builder.failed())throw fail();
     }
-    metrics.mapping_ram_peak=std::max<std::uint64_t>(metrics.mapping_ram_peak,builder.workingBytes());
     ++metrics.direct_map_runs;
     metrics.direct_map_coordinates+=run.count;
    }
+   metrics.mapping_ram_peak=builder.workingBytes();
    const auto finish_start=Clock::now();
    value->digest=digest.finish();
-   out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-finish_start).count();
-   out.encoding_seconds-=metrics.maphash_update_seconds;
+   if(!d.segmented){
+    out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-finish_start).count();
+    out.encoding_seconds-=metrics.maphash_update_seconds;
+   }
    builder.finish(true);
    if(!value->frozen)throw fail();
    out.value=std::move(value);
@@ -403,10 +502,12 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    const auto&d=descriptors[jobs[j]];
    const auto&out=results[j];
    std::cerr<<"MAPPING_PARALLEL_TEMPLATE {\"ordinal\":"<<jobs[j]
-    <<",\"family\":"<<std::quoted(d.source?"view":"terminal")
+    <<",\"family\":"<<std::quoted(d.source?"view":d.segmented?"segmented-terminal":"terminal")
     <<",\"view_id\":"<<std::quoted(d.view_id?*d.view_id:"")
     <<",\"padded\":"<<d.padded<<",\"bytes\":"<<out.metrics.maphash_bytes
     <<",\"updates\":"<<out.metrics.maphash_updates
+    <<",\"direct_runs\":"<<out.metrics.direct_map_runs
+    <<",\"frozen_runs\":"<<out.value->run_count
     <<",\"SHA_update_seconds\":"<<out.metrics.maphash_update_seconds
     <<",\"wall_seconds\":"<<out.seconds<<",\"worker\":"<<out.worker<<"}\n";
   }
@@ -511,7 +612,7 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
   }else if(indices){
    const MappingDescriptor terminal{descriptor,nullptr,indices,c.padded,c.only_root};
    MappingSpans spans(terminal,*staticBase());
-   StaticSourceMap::Run run;
+   MappingSpan run;
    while(spans.next(run))appendSpan(run);
   }else for(std::size_t j=0;j<c.padded;++j){
    const auto l=c.map(j);++p.callback_calls;
@@ -776,6 +877,11 @@ void Commitments::deferSqueezedNativeTerminal(const std::string&id,
   return segments[i]->at(slot-(i?ends[i-1]:0));
  };
  deferBaseMapped(id,actual,padded,std::move(source),h,q,nullptr);
+}
+void Commitments::deferSqueezedNativeTerminal(const std::string&id,const SegmentedTerminalMapping&mapping,
+                                              const Hidden&h,const std::vector<Fr>&q){
+ deferBaseMapped(id,mapping.actual(),mapping.padded(),
+                 [&mapping](std::size_t slot){return mapping.at(slot);},h,q,&mapping);
 }
 void Commitments::deferBaseMapped(const std::string&id,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>index,const Hidden&h,const std::vector<Fr>&q,const void*descriptor){need(actual>0 && actual<=padded,"classified base claim shape");
  if(static_source_enabled_){auto base=staticBase();Claim c{id,"native-base/"+id,h,q,padded,[base,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};return {base->at(index(j)),Fr(0),false};}};c.static_locator=true;deferTrusted(std::move(c),descriptor);return;}

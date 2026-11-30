@@ -7,8 +7,15 @@ StaticBaseMap::StaticBaseMap(const Layout&p):size_(p.master_actual),runs_(p.base
  need(covered==size_,"PERF4 static base omission");directory_.resize((size_+4095)/4096);std::size_t k=0;
  for(std::size_t bucket=0;bucket<directory_.size();++bucket){auto at=bucket*4096;while(at>=runs_[k].begin+runs_[k].count)++k;need(k<=UINT32_MAX,"PERF4 static directory index");directory_[bucket]=k;}
 }
+const Piece& StaticBaseMap::pieceAt(std::size_t at)const{
+ need(at<size_,"partitioned base bounds");
+ auto k=directory_[at/4096];
+ while(at>=runs_[k].begin+runs_[k].count)++k;
+ return runs_[k];
+}
 Coordinate StaticBaseMap::at(std::size_t at)const{
- need(at<size_,"partitioned base bounds");auto k=directory_[at/4096];while(at>=runs_[k].begin+runs_[k].count)++k;const auto&r=runs_[k];return {r.start.root,std::uint32_t(r.start.index+at-r.begin)};
+ const auto&r=pieceAt(at);
+ return {r.start.root,std::uint32_t(r.start.index+at-r.begin)};
 }
 StaticSourceMap::StaticSourceMap(const Layout&p,const View&v,const StaticBaseMap&base):padded_(v.padded){
  need(padded_ && v.actual<=padded_,"PERF4 static view shape");std::size_t covered=0;

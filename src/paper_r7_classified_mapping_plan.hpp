@@ -100,13 +100,16 @@ class Builder {
  // Append a verified consecutive span while preserving the scalar builder's
  // greedy grouping at its boundary with previous locations of this root.
  void appendContiguous(std::size_t j,std::size_t count,Coordinate first){
+  appendStrided(j,count,first,1);
+ }
+ void appendStrided(std::size_t j,std::size_t count,Coordinate first,std::int64_t stride){
   while(count && fits_){
    append(j,first);
    if(!fits_ || --count==0)return;
-   ++j;++first.index;
+   ++j;first.index=std::uint32_t(std::int64_t(first.index)+stride);
    auto&r=plan_.runs[last_[first.root]];
-   if(r.count>1 && r.logical_step==1 && r.stride==1 &&
-      j-r.begin==r.count && std::uint64_t(r.first.index)+r.count==first.index){
+   if(r.count>1 && r.logical_step==1 && r.stride==stride &&
+      j-r.begin==r.count && std::int64_t(r.first.index)+std::int64_t(r.count)*stride==first.index){
     r.count+=count;
     return;
    }

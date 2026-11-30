@@ -6,6 +6,7 @@ class StaticBaseMap {
  std::size_t size_;std::vector<Piece>runs_;std::vector<std::uint32_t>directory_;
  public:explicit StaticBaseMap(const Layout&);
  Coordinate at(std::size_t)const;
+ const Piece& pieceAt(std::size_t)const;
  const std::vector<Piece>&runs()const{return runs_;}
  std::size_t bytes()const{return sizeof(*this)+runs_.capacity()*sizeof(Piece)+directory_.capacity()*sizeof(std::uint32_t);}
 };
