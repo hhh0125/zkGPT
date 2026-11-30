@@ -39,6 +39,7 @@
   witness.executionForR7().val[0].at(at)+=Fr(1);
  }
  timed("classified-physical-zero-tails",[&]{pcs.constrainBaseTails();});
+ if(squeeze)pcs.enablePublicMappings(*publicArtifacts,*squeeze);
  checked(io,"single/direct-logical-domain");
  if(!isP && std::getenv("R7_CLASSIFIED_LAYOUT_FD"))timed("serialize-category-layout",[&]{
   std::ostringstream out;
@@ -46,12 +47,7 @@
   output(fd("R7_CLASSIFIED_LAYOUT_FD"),out.str());
  });
  timed("classified-public-Y-constants-and-input-definition",[&]{
-  auto all=std::make_shared<PublicEntries>(trustedPublicEntries(s,ctx));
-  Writer binding;binding.text(liveSuite);binding.text(layout_id);binding.number(all->size());for(auto&e:*all){binding.number(e.first,8);binding.scalar(e.second);}bindPublic(io,"Classified/public-entries",binding.b);
-  auto N=classified::power2(all->size());std::vector<Fr>point;for(unsigned j=0;j<r1::log2exact(N);++j)point.push_back(io.coin("Classified/public-query/"+std::to_string(j)));auto weights=r1::weights(point);Fr expected=0;for(std::size_t j=0;j<all->size();++j)expected+=weights[j]*all->at(j).second;
-  pcs.deferBase(
-   "public/Y-constants",
-   all->size(),N,[all](std::size_t j){return all->at(j).first;},publicHidden(io,"Classified/public-expected",expected),point);
+  pcs.deferPublicEntries(trustedPublicEntries(s,ctx),liveSuite);
  });
  for(auto id:{"public/Y","public/constants"})checked(io,id);
  const auto&terminalGraph=squeeze?publicArtifacts->graph():*graph;

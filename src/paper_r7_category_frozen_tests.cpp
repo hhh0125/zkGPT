@@ -28,6 +28,24 @@ struct AuthenticationTestAccess {
   need(p.ready && p.plan().frozen && !p.callback_calls && !p.full_scans && !c.claims_.at(i).map,
        "segmented registration must use its prefrozen mapping");
  }
+ static void enablePublic(Commitments&c,const layeredCircuit&graph){
+  c.beginPublicMappings(graph,r1::hash(Bytes{1,2,3}),r1::hash(Bytes{4,5,6}));
+ }
+ static void reverseFixtureMap(Commitments&c){
+  auto&auth=*c.category_auth_;
+  auto&p=auth.claims.at(0);
+  need(p.mapping && p.mapping->frozen && !p.mapping->expanded_digest && p.mapping->padded==2
+       && p.mapping->bias_runs.empty(),"test compact two-coordinate map");
+  auto reversed=std::make_shared<Commitments::Authentication::MappingTemplate>();
+  reversed->padded=p.mapping->padded;reversed->only_root=p.mapping->only_root;
+  mapping::Builder builder(*reversed,auth.store,1u<<20,c.roots_.size());
+  builder.appendStrided(0,2,{1,1},-1);
+  builder.finish(true);
+  need(reversed->frozen,"test reverse map freeze");
+  p.mapping=std::move(reversed);
+ }
+ static std::uint64_t encodes(const Commitments&c){return c.auth_metrics_.canonical_record_encodes;}
+ static std::uint64_t hashBytes(const Commitments&c){return c.auth_metrics_.maphash_bytes;}
  static void invalidate(Commitments&c){c.category_auth_->claims[0].mapping.reset();}
  static void wrongSession(Commitments&c){c.category_auth_->session="other";}
 };
@@ -421,6 +439,75 @@ void segmentedLifecycle(){
  Access::wrongSession(*f.c);
  rejects([&]{Access::bias(*f.c,0);},"cross-session");
 }
+void publicMappingDifferential(){
+ auto run=[](bool compact){
+  LocalIO io;
+  OSRandom rng;
+  auto l=layout();
+  cl::View named{};
+  named.id="public-mapping-fixture";named.mapped=true;
+  named.actual=6;named.padded=8;
+  named.spans={{11,3,Fr(2)},{25,2,Fr(0)},{11,1,Fr(3)}};
+  l.views.emplace(named.id,named);
+  std::vector<Fr>x(13,Fr(2));
+  cl::Prepared prepared;
+  cl::Commitments c(io,l,[](std::size_t j){return Fr(j+1);},&prepared,&rng,x);
+  c.constrainBaseTails();
+  layeredCircuit graph;
+  if(compact)Access::enablePublic(c,graph);
+  const auto h=oneblock::publicHidden(io,"mapping/value",Fr(0));
+  const std::vector<Fr> q{Fr(2),Fr(3),Fr(5)},rho{Fr(7)};
+  c.prepareStaticMappings({});
+  auto view=c.view(named.id);
+  view.open(io,{q,h.handle},&h,&rng,"public/named-view");
+  std::vector<Fr> coefficients;
+  for(std::size_t k=0;k<3;++k){
+   const auto weights=Access::k(c,k,rho);
+   coefficients.insert(coefficients.end(),weights.begin(),weights.end());
+  }
+  const auto endpoint=Access::endpoint(c,std::vector<Fr>(6,Fr(19)),rho,false);
+  need(bool(endpoint),"public mapping endpoint present");
+  need(Access::hashBytes(c)==(compact?0:8*41)
+       && Access::encodes(c)==(compact?0:8),"public mapping expanded hash accounting");
+  const auto bias=Access::bias(c,0);
+  if(compact){
+   c.deferBase("caller-callback",4,4,[](std::size_t j){return j;},h,{Fr(2),Fr(3)});
+   need(Access::hashBytes(c)==4*41 && Access::encodes(c)==4,"unbound callback must retain expanded authentication");
+  }
+  return std::make_tuple(coefficients,bias,*endpoint);
+ };
+ need(run(false)==run(true),"public mapping freeze, bias and endpoint differential");
+}
+
+// Both synthetic private coordinates have value 42. Reversing their map
+// preserves the initial inner product while changing the public K polynomial.
+void publicMappingProtocol(fs::FsIO&io,bool compact,bool reverse){
+ auto l=layout();
+ cl::View named{};
+ named.id="public-mapping-protocol-view";named.mapped=true;
+ named.actual=2;named.padded=2;named.spans={{13,2,Fr(0)}};
+ l.views.emplace(named.id,named);
+ cl::Prepared prepared;
+ OSRandom rng;
+ std::vector<Fr>x;
+ for(unsigned j=0;j<13;++j)x.emplace_back(j+1);
+ const auto value=[](std::size_t j){return j==13 || j==14?Fr(42):Fr(j+1);};
+ cl::Commitments c(io,l,io.prover()?oneblock::Value(value):oneblock::Value{},
+                   io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);
+ c.constrainBaseTails();
+ layeredCircuit graph;
+ if(compact)Access::enablePublic(c,graph);
+ c.prepareStaticMappings({});
+ auto view=c.view(named.id);
+ const auto h=oneblock::exchangeHidden(io,"mapping/value",Fr(42),io.prover()?&rng:nullptr);
+ view.open(io,{{Fr(7)},h.handle},io.prover()?&h:nullptr,io.prover()?&rng:nullptr,"public/named-view");
+ if(reverse){
+  need(compact && io.prover(),"test internal map reversal is prover fixture only");
+  Access::reverseFixtureMap(c);
+ }
+ c.authenticateUnifiedInput(x);
+ need(c.authenticated(),"public mapping independent fixture authentication");
+}
 void weightedFusion(){
  Fixture f;
  std::vector<u32> a(512,1);
@@ -597,4 +684,14 @@ void directRunDifferential(){
  check(1<<20);
  check(640);
 }
-int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="segmented-prefreeze"){segmentedPrefreeze();return 0;}if(std::string(argv[1])=="segmented-template-reuse"){segmentedPrefreeze(true);return 0;}if(std::string(argv[1])=="weighted-fusion"){weightedFusion();return 0;}if(std::string(argv[1])=="weighted-guards"){weightedGuards();return 0;}if(std::string(argv[1])=="segmented-guards"){segmentedGuards();return 0;}if(std::string(argv[1])=="segmented-lifecycle"){segmentedLifecycle();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";const std::string mode(argv[2]);const bool weighted=mode=="weighted" || mode=="weighted-changed";fs::Binding binding{weighted?"Full12SqueezedDirectAllMasked":"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);if(weighted)weightedProtocol(*io,mode=="weighted-changed");else protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate",std::string(argv[2])=="segmented");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="segmented-prefreeze"){segmentedPrefreeze();return 0;}if(std::string(argv[1])=="segmented-template-reuse"){segmentedPrefreeze(true);return 0;}if(std::string(argv[1])=="public-mapping"){publicMappingDifferential();return 0;}if(std::string(argv[1])=="weighted-fusion"){weightedFusion();return 0;}if(std::string(argv[1])=="weighted-guards"){weightedGuards();return 0;}if(std::string(argv[1])=="segmented-guards"){segmentedGuards();return 0;}if(std::string(argv[1])=="segmented-lifecycle"){segmentedLifecycle();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";const std::string mode(argv[2]);if(mode=="public-map" || mode=="public-map-reversed" || mode=="public-map-legacy"){
+ const bool compact=mode!="public-map-legacy";
+ const fs::Binding binding{compact?"Full12SqueezedDirectAllMaskedPublicMapping":"Full12SqueezedDirectAllMasked",
+     "category-public-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};
+ std::unique_ptr<fs::FsIO> pipe;
+ if(p)pipe=std::make_unique<fs::FsProverIO>(argv[3],binding);
+ else pipe=std::make_unique<fs::FsVerifierIO>(argv[3],binding);
+ publicMappingProtocol(*pipe,compact,mode=="public-map-reversed");
+ pipe->finish();std::cout<<pipe->metadataJson()<<'\n';return 0;
+ }
+ const bool weighted=mode=="weighted" || mode=="weighted-changed";fs::Binding binding{weighted?"Full12SqueezedDirectAllMasked":"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);if(weighted)weightedProtocol(*io,mode=="weighted-changed");else protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate",std::string(argv[2])=="segmented");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

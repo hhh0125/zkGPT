@@ -6,6 +6,7 @@
 #include "paper_r7_single_hyrax.hpp"
 #include <unordered_map>
 namespace zkgpt::r7::oneblock::unified::detail {class Workers;}
+namespace zkgpt::r7::oneblock {struct CircuitSqueezePlan;}
 namespace zkgpt::r7::oneblock::classified {
 class StaticBaseMap;class StaticSourceMap;
 // A session-local view of the canonical vectors in packed MLE order.
@@ -23,7 +24,7 @@ class SegmentedTerminalMapping {
   std::vector<Segment> segments_;
   std::size_t actual_, padded_;
 };
-struct Claim {std::string id,map_id;Hidden value;std::vector<Fr>point;std::size_t padded=0;std::function<Located(std::size_t)>map;int only_root=-1;Digest map_digest{};bool static_locator=false;};
+struct Claim {std::string id,map_id;Hidden value;std::vector<Fr>point;std::size_t padded=0;std::function<Located(std::size_t)>map;int only_root=-1;Digest map_digest{};bool static_locator=false;Bytes public_mapping{};};
 struct Root {
  RootSpec spec;VectorPC pc;std::optional<VectorSecret>secret;Value value;
  std::function<void(IO&,const Query&,const Hidden*,Random*,const std::string&)>open;
@@ -39,6 +40,9 @@ struct AuthMetrics {std::uint64_t map_calls=0,map_coordinates=0,kernel_calls=0,k
  std::uint64_t direct_map_runs=0,direct_map_coordinates=0,maphash_updates=0,maphash_bytes=0;
  double maphash_update_seconds=0;
  std::uint64_t map_bias_serializations=0,map_bias_reuses=0;
+ std::uint64_t canonical_record_encodes=0,public_templates=0,hashed_templates=0;
+ std::uint64_t compact_descriptors=0,compact_descriptor_bytes=0,generic_callbacks=0;
+ double mapping_freeze_seconds=0;
  std::uint64_t static_base_builds=0,static_source_builds=0,static_source_hits=0,static_locator_bytes=0;
  std::uint64_t rowmajor_coordinate_lookups=0,kernel_matched=0,partial_coordinates=0,fallback_map_queries=0,frozen_coordinates=0,fr_multiplications=0,fr_additions=0,cpp_allocations=0,cpp_allocated_bytes=0;
  std::uint64_t endpoint_calls=0,endpoint_fast_coordinates=0,endpoint_fast_blocks=0,endpoint_dense_coordinates=0,endpoint_dense_bytes=0,endpoint_fold_coordinates=0;
@@ -89,7 +93,7 @@ class Commitments {
  struct MappingTemplate:mapping::Plan {
   struct BiasRun {std::size_t begin,count;Fr value;};
   std::vector<BiasRun>bias_runs;
-  std::size_t padded=0;int only_root=-1;Digest digest{};
+  std::size_t padded=0;int only_root=-1;std::optional<Digest> expanded_digest;
  };
  struct Prepared:mapping::Plan {
   std::shared_ptr<const MappingTemplate>mapping;
@@ -123,7 +127,7 @@ class Commitments {
  Fr prepareClaim(const Claim&,Authentication&,std::size_t)const;
  void prepareCategoryClaim(Claim&,Authentication&,std::size_t,const void*descriptor,const StaticSourceMap*,const std::vector<std::uint32_t>*);
  void deferTrusted(Claim,const void*descriptor=nullptr,const StaticSourceMap*source=nullptr,const std::vector<std::uint32_t>*indices=nullptr);
- void deferBaseMapped(const std::string&,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>,const Hidden&,const std::vector<Fr>&,const void*descriptor);
+ void deferBaseMapped(const std::string&,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>,const Hidden&,const std::vector<Fr>&,const void*descriptor,Bytes public_mapping={});
  std::unique_ptr<Authentication>category_auth_;bool category_failed_=false;
  std::vector<Fr>kernel(std::size_t,const std::vector<Fr>&,const Authentication&)const;
  std::optional<Fr>categoryKernelEndpoint(const std::vector<Fr>&,const std::vector<Fr>&,const Authentication&,bool require_profitable=true)const;
@@ -134,6 +138,16 @@ class Commitments {
  bool static_source_enabled_=false;std::vector<unsigned char>single_public_roots_;
  std::shared_ptr<const StaticBaseMap>static_base_;
  std::unordered_map<std::string,std::shared_ptr<const StaticSourceMap>>static_sources_;
+ // The registry contains only vectors owned by the independently discovered
+ // canonical graph. Pointer keys are local; the transcript carries layer/port.
+ bool public_mapping_mode_=false;
+ std::map<const SegmentedTerminalMapping::Indices*,std::pair<std::size_t,unsigned>> public_terminals_;
+ void beginPublicMappings(const layeredCircuit&,const Digest&,const Digest&);
+ Bytes viewMappingSource(const View&)const;
+ Bytes terminalMappingSource(const SegmentedTerminalMapping::Indices&,std::size_t)const;
+ Bytes segmentedMappingSource(const SegmentedTerminalMapping&)const;
+ void bindMappingSource(Writer&,const Claim&);
+ const char*categoryInputSuite()const;
  std::shared_ptr<const StaticBaseMap>staticBase();
  Located publicLocation(Located)const;
  void initializeSingle(Value,Prepared*,const std::vector<Fr>&,const std::vector<Fr>*);
@@ -156,6 +170,8 @@ class Commitments {
  void defer(Claim);
  // Prepares immutable public mappings without reading a query or touching IO.
  // Terminal vectors belong to the live independently constructed circuit.
+ void enablePublicMappings(const R6PublicArtifacts&,const CircuitSqueezePlan&);
+ void deferPublicEntries(const std::vector<std::pair<std::size_t,Fr>>&,const char*outer_suite);
  using TerminalMapping = std::pair<const std::vector<std::uint32_t>*,std::size_t>;
  void prepareStaticMappings(const std::vector<TerminalMapping>&,
                             const std::vector<const SegmentedTerminalMapping*>& = {});

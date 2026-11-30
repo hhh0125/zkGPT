@@ -5,6 +5,7 @@
 #include "paper_r7_k_terminal.hpp"
 #include "paper_r7_static_source_map.hpp"
 #include "paper_r7_native_workers.hpp"
+#include "paper_r7_circuit_squeeze.hpp"
 #include <algorithm>
 #include <atomic>
 #include <openssl/evp.h>
@@ -39,6 +40,7 @@ class MapHash {
   need(buffer_bytes>=map_record_bytes && ctx_ && EVP_DigestInit_ex(ctx_.get(),EVP_sha256(),nullptr)==1,"classified map digest init");
  }
  void append(const Located&l){
+  if(metrics_)++metrics_->canonical_record_encodes;
   if(used_+41>buffer_.size()){flush();}
   buffer_[used_++]=l.constant?1:0;for(auto n:{l.coordinate.root,l.coordinate.index})for(unsigned j=0;j<4;++j)buffer_[used_++]=std::uint8_t(n>>(8*j));
   // Only canonical bytes of an exactly equal, previously validated public Fr
@@ -74,7 +76,7 @@ class MapHash {
    }
    used_+=map_record_bytes*n;
    count-=n;
-   if(metrics_)metrics_->map_bias_reuses+=n;
+   if(metrics_){metrics_->map_bias_reuses+=n;metrics_->canonical_record_encodes+=n;}
   }
  }
  // Native index vectors and their structural tail have canonical zero bias.
@@ -91,6 +93,7 @@ class MapHash {
     std::memcpy(out,record.data(),record.size());
     putMapIndex(out+5,std::uint32_t(index));
    }
+   if(metrics_)metrics_->canonical_record_encodes+=n;
    used_+=map_record_bytes*n;
    count-=n;
   }
@@ -109,6 +112,7 @@ struct MappingDescriptor {
  std::size_t bias_runs=0;
  const std::string*view_id=nullptr;
  const SegmentedTerminalMapping*segmented=nullptr;
+ bool public_source=false;
 };
 
 struct MappingSpan : StaticSourceMap::Run {
@@ -176,11 +180,11 @@ class MappingSpans {
  }
 };
 
-using CandidateKey=std::array<std::uint64_t,13>;
+using CandidateKey=std::array<std::uint64_t,14>;
 CandidateKey candidateKey(const MappingDescriptor&d,const StaticBaseMap&base){
- CandidateKey key{d.padded,std::uint64_t(d.only_root)};
- for(std::size_t i=2;i<key.size();++i){
-  const auto j=(d.padded-1)*(i-2)/(key.size()-3);
+ CandidateKey key{d.padded,std::uint64_t(d.only_root),d.public_source};
+ for(std::size_t i=3;i<key.size();++i){
+  const auto j=(d.padded-1)*(i-3)/(key.size()-4);
   Located loc{{},Fr(0),true};
   if(d.source)loc=d.source->at(j);
   else if(d.segmented && j<d.segmented->actual())loc={base.at(d.segmented->at(j)),Fr(0),false};
@@ -191,7 +195,7 @@ CandidateKey candidateKey(const MappingDescriptor&d,const StaticBaseMap&base){
 }
 
 bool sameMapping(const MappingDescriptor&a,const MappingDescriptor&b,const StaticBaseMap&base){
- if(a.padded!=b.padded || a.only_root!=b.only_root)return false;
+ if(a.padded!=b.padded || a.only_root!=b.only_root || a.public_source!=b.public_source)return false;
  if(a.terminal && b.terminal && *a.terminal==*b.terminal)return true;
  if(a.segmented && b.segmented && a.segmented->actual()==b.segmented->actual()){
   const auto& left=a.segmented->segments();
@@ -267,6 +271,86 @@ std::uint32_t SegmentedTerminalMapping::at(std::size_t slot)const{
  const auto&segment=*std::prev(end);
  return segment.indices->at(slot-segment.begin);
 }
+namespace {
+Writer mappingSource(const char*family,std::size_t actual,std::size_t padded){
+ Writer out;out.text("Classified/public-deterministic-mapping/v1");out.text(family);
+ out.number(actual,8);out.number(padded,8);return out;
+}
+}
+const char*Commitments::categoryInputSuite()const{
+ return public_mapping_mode_?"R7-CATEGORY-INPUT-PUBLIC-DETERMINISTIC-MAPPING-v1":single::suite;
+}
+void Commitments::beginPublicMappings(const layeredCircuit&graph,const Digest&circuit,const Digest&plan){
+ need(layout_.category_mode && sealed_ && tails_constrained_ && !category_failed_ && !authenticated_
+      && claims_.empty() && !category_auth_ && !public_mapping_mode_
+      && io_.session()==session_ && single_public_coordinates_.empty(),"category public mapping lifecycle");
+ decltype(public_terminals_) terminals;
+ for(std::size_t layer=0;layer<graph.circuit.size();++layer){
+  const auto&node=graph.circuit[layer];
+  terminals.emplace(&node.ori_id_u,std::make_pair(layer,0));
+  terminals.emplace(&node.ori_id_v,std::make_pair(layer,1));
+ }
+ Writer source;source.text("R7-CATEGORY-INPUT-PUBLIC-DETERMINISTIC-MAPPING-v1");source.text(identity_);
+ source.raw(Bytes(circuit.begin(),circuit.end()));source.raw(Bytes(plan.begin(),plan.end()));
+ bindPublic(io_,"Classified/public-mapping-rules",source.b);
+ public_terminals_.swap(terminals);
+ public_mapping_mode_=true;
+}
+void Commitments::enablePublicMappings(const R6PublicArtifacts&artifacts,const CircuitSqueezePlan&plan){
+ need(plan.mode!=SqueezeMode::serial && plan.sequence_length==artifacts.plan().shape.sequence_length
+      && hex(plan.canonical_digest)==artifacts.plan().circuit_id,"category public mapping circuit identity");
+ beginPublicMappings(artifacts.graph(),plan.canonical_digest,plan.digest);
+}
+Bytes Commitments::viewMappingSource(const View&v)const{
+ if(!public_mapping_mode_ || (!v.mapped && v.pieces.empty()))return {};
+ auto source=mappingSource(v.mapped?"layout-mapped-view":"layout-helper-pieces",v.actual,v.padded);
+ source.text(v.id);return std::move(source.b);
+}
+Bytes Commitments::terminalMappingSource(const SegmentedTerminalMapping::Indices&indices,std::size_t padded)const{
+ const auto at=public_terminals_.find(&indices);
+ if(at==public_terminals_.end())return {};
+ auto source=mappingSource("canonical-terminal",indices.size(),padded);
+ source.number(at->second.first,8);source.number(at->second.second);return std::move(source.b);
+}
+Bytes Commitments::segmentedMappingSource(const SegmentedTerminalMapping&mapping)const{
+ if(!public_mapping_mode_)return {};
+ auto source=mappingSource("segmented-canonical-terminal",mapping.actual(),mapping.padded());
+ source.number(mapping.segments().size());
+ for(const auto&segment:mapping.segments()){
+  const auto at=public_terminals_.find(segment.indices);
+  if(at==public_terminals_.end())return {};
+  source.number(at->second.first,8);source.number(at->second.second);
+  source.number(segment.begin,8);source.number(segment.indices->size(),8);
+ }
+ return std::move(source.b);
+}
+void Commitments::bindMappingSource(Writer&out,const Claim&c){
+ if(public_mapping_mode_)out.number(!c.public_mapping.empty(),1);
+ if(c.public_mapping.empty()){
+  out.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));
+ }else{
+  out.number(c.public_mapping.size());
+  out.raw(c.public_mapping);
+  ++auth_metrics_.compact_descriptors;
+  auth_metrics_.compact_descriptor_bytes+=c.public_mapping.size();
+ }
+}
+void Commitments::deferPublicEntries(const std::vector<std::pair<std::size_t,Fr>>&entries,const char*outer_suite){
+ need(layout_.category_mode && sealed_ && tails_constrained_ && !category_failed_ && !authenticated_
+      && io_.session()==session_ && !names_.count("public/Y-constants") && !entries.empty(),
+      "classified public entries lifecycle");
+ Writer binding;binding.text(outer_suite);binding.text(identity_);binding.number(entries.size());
+ for(const auto&entry:entries){binding.number(entry.first,8);binding.scalar(entry.second);}
+ bindPublic(io_,"Classified/public-entries",binding.b);
+ const auto padded=power2(entries.size());
+ std::vector<Fr>point;
+ for(unsigned j=0;j<r1::log2exact(padded);++j)point.push_back(io_.coin("Classified/public-query/"+std::to_string(j)));
+ const auto weights=r1::weights(point);Fr expected=0;
+ for(std::size_t j=0;j<entries.size();++j)expected+=weights[j]*entries[j].second;
+ auto source=public_mapping_mode_?mappingSource("bound-output-and-constants",entries.size(),padded).b:Bytes{};
+ deferBaseMapped("public/Y-constants",entries.size(),padded,[&](std::size_t j){return entries.at(j).first;},
+                 publicHidden(io_,"Classified/public-expected",expected),point,nullptr,std::move(source));
+}
 void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&terminals,
                                          const std::vector<const SegmentedTerminalMapping*>&segmented){
  if(!layout_.category_mode || !static_source_enabled_ || serialMapReference() || !single_public_coordinates_.empty())return;
@@ -302,7 +386,7 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    if(bytes>bias_allowed)continue;
    bias_allowed-=bytes;
    const int hint=!view.mapped && view.pieces.size()<=1?int(view.start.root):-1;
-   descriptors.push_back({&view,source.get(),nullptr,view.padded,hint,std::size_t(nonzero),&id});
+   descriptors.push_back({&view,source.get(),nullptr,view.padded,hint,std::size_t(nonzero),&id,nullptr,public_mapping_mode_});
   }
   std::map<const void*,std::size_t>seen_terminals;
   for(const auto&[indices,padded]:terminals){
@@ -311,13 +395,14 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    const auto [seen,inserted]=seen_terminals.emplace(indices,padded);
    need(seen->second==padded,"category static terminal descriptor shape");
    if(!inserted || auth.templates.count(indices))continue;
-   descriptors.push_back({indices,nullptr,indices,padded,-1});
+   descriptors.push_back({indices,nullptr,indices,padded,-1,0,nullptr,nullptr,public_terminals_.count(indices)!=0});
   }
   for(const auto*terminal:segmented){
    need(terminal,"category null segmented terminal mapping");
    const auto [seen,inserted]=seen_terminals.emplace(terminal,terminal->padded());
    if(!inserted || auth.templates.count(terminal))continue;
-   descriptors.push_back({terminal,nullptr,nullptr,terminal->padded(),-1,0,nullptr,terminal});
+   descriptors.push_back({terminal,nullptr,nullptr,terminal->padded(),-1,0,nullptr,terminal,
+                          !segmentedMappingSource(*terminal).empty()});
   }
   const auto describe_end=Clock::now();
   std::map<CandidateKey,std::vector<std::size_t>>candidates;
@@ -342,8 +427,10 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
     jobs.push_back(j);
    }else{
     canonical[j]=*known;
-    dedup_bytes+=descriptor.padded*map_record_bytes;
-    dedup_updates+=(descriptor.padded+records_per_update-1)/records_per_update;
+    if(!descriptor.public_source){
+     dedup_bytes+=descriptor.padded*map_record_bytes;
+     dedup_updates+=(descriptor.padded+records_per_update-1)/records_per_update;
+    }
    }
   }
   std::stable_sort(jobs.begin(),jobs.end(),[&](auto a,auto b){
@@ -373,7 +460,8 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    value->only_root=d.only_root;
    value->bias_runs.reserve(d.bias_runs);
    mapping::Builder builder(*value,auth.store,budget,roots_.size());
-   MapHash digest(&out.metrics,mapping_buffer_bytes);
+   std::optional<MapHash> digest;
+   if(!d.public_source)digest.emplace(&out.metrics,mapping_buffer_bytes);
    MappingSpans spans(d,*base);
    MappingSpan run;
    const auto fail=[&]{
@@ -388,12 +476,13 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
      need(loc.coordinate.index<actual && last>=0 && std::uint64_t(last)<actual,"classified direct map span bounds");
     }
     if(d.only_root>=0)need(!loc.constant && loc.bias.isZero() && loc.coordinate.root==std::size_t(d.only_root),"classified invalid root-only map hint");
-    if(d.segmented){
-     digest.appendZeroBiasSpan(loc,run.count,run.stride);
-    }else{
-     const auto encode_start=Clock::now();
-     digest.appendContiguous(loc,run.count);
-     out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-encode_start).count();
+    if(digest){
+     if(d.segmented)digest->appendZeroBiasSpan(loc,run.count,run.stride);
+     else{
+      const auto encode_start=Clock::now();
+      digest->appendContiguous(loc,run.count);
+      out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-encode_start).count();
+     }
     }
     if(d.source && !loc.bias.isZero()){
      auto&bias=value->bias_runs;
@@ -410,12 +499,14 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    }
    metrics.mapping_ram_peak=builder.workingBytes();
    const auto finish_start=Clock::now();
-   value->digest=digest.finish();
-   if(!d.segmented){
+   if(digest)value->expanded_digest=digest->finish();
+   if(digest && !d.segmented){
     out.encoding_seconds+=std::chrono::duration<double>(Clock::now()-finish_start).count();
     out.encoding_seconds-=metrics.maphash_update_seconds;
    }
+   const auto freeze_started=Clock::now();
    builder.finish(true);
+   metrics.mapping_freeze_seconds+=std::chrono::duration<double>(Clock::now()-freeze_started).count();
    if(!value->frozen)throw fail();
    out.value=std::move(value);
    out.seconds=std::chrono::duration<double>(Clock::now()-job_start).count();
@@ -454,6 +545,10 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
     total.template_cache_bytes+=sizeof(value)+value.bytes()+value.bias_runs.capacity()*sizeof(Authentication::MappingTemplate::BiasRun);
     total.direct_map_runs+=m.direct_map_runs;
     total.direct_map_coordinates+=m.direct_map_coordinates;
+    total.public_templates+=!value.expanded_digest;
+    total.hashed_templates+=bool(value.expanded_digest);
+    total.canonical_record_encodes+=m.canonical_record_encodes;
+    total.mapping_freeze_seconds+=m.mapping_freeze_seconds;
     total.maphash_bytes+=m.maphash_bytes;
     total.maphash_updates+=m.maphash_updates;
     total.maphash_update_seconds+=m.maphash_update_seconds;
@@ -490,12 +585,12 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    <<",\"avoided_bytes\":"<<dedup_bytes<<",\"avoided_updates\":"<<dedup_updates
    <<",\"key_seconds\":"<<key_seconds<<",\"comparisons\":"<<comparisons
    <<",\"compare_seconds\":"<<compare_seconds<<",\"workers\":"<<max_workers
-   <<",\"buffer_bytes\":"<<mapping_buffer_bytes<<",\"encoding_thread_seconds\":"<<encoding
+   <<",\"buffer_bytes\":"<<(std::any_of(descriptors.begin(),descriptors.end(),[](const auto&d){return !d.public_source;})?mapping_buffer_bytes:0)<<",\"encoding_thread_seconds\":"<<encoding
    <<",\"task_thread_seconds\":"<<total_job_seconds<<",\"hash_and_freeze_wall_seconds\":"<<hash_wall
    <<",\"describe_wall_seconds\":"<<std::chrono::duration<double>(describe_end-start).count()
    <<",\"publish_wall_seconds\":"<<publish_wall<<",\"critical_task_seconds\":"<<critical
    <<",\"file_bytes\":"<<bytes<<",\"bias_bytes\":"<<auth.bias_bytes
-   <<",\"buffer_bytes_upper\":"<<max_workers*mapping_buffer_bytes
+   <<",\"buffer_bytes_upper\":"<<(std::any_of(descriptors.begin(),descriptors.end(),[](const auto&d){return !d.public_source;})?max_workers*mapping_buffer_bytes:0)
    <<",\"temporary_task_bytes\":"<<results.capacity()*sizeof(Result)+descriptors.capacity()*sizeof(MappingDescriptor)
    <<",\"wall_seconds\":"<<elapsed<<"}\n";
   for(std::size_t j=0;j<jobs.size();++j){
@@ -504,6 +599,7 @@ void Commitments::prepareStaticMappings(const std::vector<TerminalMapping>&termi
    std::cerr<<"MAPPING_PARALLEL_TEMPLATE {\"ordinal\":"<<jobs[j]
     <<",\"family\":"<<std::quoted(d.source?"view":d.segmented?"segmented-terminal":"terminal")
     <<",\"view_id\":"<<std::quoted(d.view_id?*d.view_id:"")
+    <<",\"public_deterministic\":"<<(d.public_source?"true":"false")
     <<",\"padded\":"<<d.padded<<",\"bytes\":"<<out.metrics.maphash_bytes
     <<",\"updates\":"<<out.metrics.maphash_updates
     <<",\"direct_runs\":"<<out.metrics.direct_map_runs
@@ -555,7 +651,8 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
   auto mapping=std::make_shared<Authentication::MappingTemplate>();
   mapping->padded=c.padded;mapping->only_root=c.only_root;
   mapping::Builder builder(*mapping,auth.store,auth.map_budget-auth.map_bytes,roots_.size());
-  MapHash digest(&auth_metrics_);
+  std::optional<MapHash> digest;
+  if(c.public_mapping.empty())digest.emplace(&auth_metrics_);
   auto failure=[&]{return std::runtime_error("category mapping freeze failed: claim="+c.id+" reason="+mapping->reason+" RAM_used="+std::to_string(auth.map_bytes+mapping->bytes())+" RAM_limit="+std::to_string(auth.map_budget)+" file_used="+std::to_string(auth.store.bytes)+" file_limit="+std::to_string(auth.store.limit));};
   const bool baseMapped=usesBaseCoordinates(c);
   bool cache=descriptor!=nullptr;
@@ -581,7 +678,7 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
   auto appendCoordinate=[&](std::size_t j,const Located&l){
    need(l.constant || (l.coordinate.root<roots_.size() && l.coordinate.index<roots_[l.coordinate.root].spec.actual),"classified map root/coordinate bounds");
    if(c.only_root>=0)need(!l.constant && l.bias.isZero() && l.coordinate.root==std::size_t(c.only_root),"classified invalid root-only map hint");
-   digest.append(l);
+   if(digest)digest->append(l);
    addBias(j,1,l.bias);
    if(!l.constant){builder.append(j,l.coordinate);updateStorage();}
   };
@@ -600,7 +697,7 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
    }
    if(c.only_root>=0)
     need(!l.constant && l.bias.isZero() && l.coordinate.root==std::size_t(c.only_root),"classified invalid root-only map hint");
-   digest.appendContiguous(l,run.count);
+   if(digest)digest->appendContiguous(l,run.count);
    addBias(run.begin,run.count,l.bias);
    if(!l.constant){builder.appendContiguous(run.begin,run.count,l.coordinate);updateStorage();}
    ++auth_metrics_.direct_map_runs;
@@ -619,7 +716,12 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
    auth_metrics_.rowmajor_coordinate_lookups+=baseMapped && !l.constant;
    appendCoordinate(j,l);
   }
-  mapping->digest=digest.finish();builder.finish(true);if(!mapping->frozen)throw failure();
+  if(digest)mapping->expanded_digest=digest->finish();
+  const auto freeze_started=Clock::now();
+  builder.finish(true);if(!mapping->frozen)throw failure();
+  auth_metrics_.mapping_freeze_seconds+=std::chrono::duration<double>(Clock::now()-freeze_started).count();
+  auth_metrics_.public_templates+=!mapping->expanded_digest;
+  auth_metrics_.hashed_templates+=bool(mapping->expanded_digest);
   auth.map_bytes+=mapping->bytes();
   if(cache){
    auth.bias_bytes+=runs.capacity()*sizeof(runs.front());
@@ -633,7 +735,10 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
   // Storage owned by cached templates. Container implementation overhead is separate.
   if(cache)auth_metrics_.template_cache_bytes+=sizeof(*p.mapping)+p.mapping->bytes()+runs.capacity()*sizeof(runs.front());
  }
- p.bias=bias;p.ready=true;c.map_digest=p.mapping->digest;
+ p.bias=bias;p.ready=true;
+ need(bool(p.mapping->expanded_digest)==c.public_mapping.empty(),"category mapping source mode mismatch");
+ if(p.mapping->expanded_digest)c.map_digest=*p.mapping->expanded_digest;
+ auth_metrics_.generic_callbacks+=p.callback_calls;
  if(weights->bytes()<=auth.weight_budget-auth.weight_bytes){auth.weight_bytes+=weights->bytes();p.weights=std::move(weights);}
  const auto elapsed=std::chrono::duration<double>(Clock::now()-wall).count();
  ++auth_metrics_.mapping_claims;auth_metrics_.template_hits+=hit;
@@ -649,7 +754,9 @@ void Commitments::prepareCategoryClaim(Claim&c,Authentication&auth,std::size_t i
  c.map={};
 }
 Fr Commitments::prepareClaim(const Claim&c,Authentication&auth,std::size_t i)const{
- if(layout_.category_mode){need(!category_failed_ && auth.session==session_ && auth.transcript.lock()==io_.transcriptOwner() && io_.session()==session_,"category prepared mapping cross-session/failed lifecycle");const auto&p=auth.claims.at(i);need(p.ready && p.mapping && p.mapping->frozen && p.mapping->digest==c.map_digest && !c.map,"category missing prepared frozen mapping");return p.bias;}
+ if(layout_.category_mode){need(!category_failed_ && auth.session==session_ && auth.transcript.lock()==io_.transcriptOwner() && io_.session()==session_,"category prepared mapping cross-session/failed lifecycle");const auto&p=auth.claims.at(i);need(p.ready && p.mapping && p.mapping->frozen && p.mapping->padded==c.padded && p.mapping->only_root==c.only_root
+       && (c.public_mapping.empty()?p.mapping->expanded_digest==c.map_digest:
+           public_mapping_mode_ && !p.mapping->expanded_digest) && !c.map,"category missing prepared frozen mapping");return p.bias;}
  auto started=processCPU();auto wall=Clock::now();++auth_metrics_.map_calls;auth_metrics_.map_coordinates+=c.padded;
  auto&p=auth.claims[i];mapping::Builder builder(p,auth.store,auth.map_budget-auth.map_bytes,roots_.size());
  auto weights=std::make_unique<Weights>(c.point,&auth_metrics_);Fr bias=0;
@@ -817,10 +924,10 @@ VectorOracle Commitments::view(const std::string&id,bool source_mle){
   }
   if(io_.prover())out.value=[this,plan](std::size_t j){auto l=publicLocation(plan->at(j));return l.constant?l.bias:roots_.at(l.coordinate.root).value(l.coordinate.index)+l.bias;};
   const auto map_id=v.id;const auto padded=v.padded;const int hint=!v.mapped && v.pieces.size()<=1?int(v.start.root):-1;
-  out.open=[this,plan,map_id,padded,hint,descriptor=&v](IO&live,const Query&q,const Hidden*h,Random*,std::string name){need(&live==&io_,"classified foreign IO session");Hidden value;if(live.prover()){need(h,"classified opening missing private evaluation");value=*h;}else value.handle=q.evaluation;Claim c{name,map_id,value,q.point,padded,[plan](std::size_t j){return plan->at(j);}};c.only_root=hint;c.static_locator=true;deferTrusted(std::move(c),descriptor,plan.get());};return out;
+  out.open=[this,plan,map_id,padded,hint,descriptor=&v](IO&live,const Query&q,const Hidden*h,Random*,std::string name){need(&live==&io_,"classified foreign IO session");Hidden value;if(live.prover()){need(h,"classified opening missing private evaluation");value=*h;}else value.handle=q.evaluation;Claim c{name,map_id,value,q.point,padded,[plan](std::size_t j){return plan->at(j);}};c.only_root=hint;c.static_locator=true;c.public_mapping=viewMappingSource(*descriptor);deferTrusted(std::move(c),descriptor,plan.get());};return out;
  }
  if(io_.prover())out.value=[this,&v](std::size_t j){auto l=publicLocation(locate(layout_,v,j));return l.constant?l.bias:roots_.at(l.coordinate.root).value(l.coordinate.index)+l.bias;};
- out.open=[this,&v](IO&live,const Query&q,const Hidden*h,Random*,std::string name){need(&live==&io_,"classified foreign IO session");Hidden value;if(live.prover()){need(h,"classified opening missing private evaluation");value=*h;}else value.handle=q.evaluation;Claim c{name,v.id,value,q.point,v.padded,[this,&v](std::size_t j){return locate(layout_,v,j);}};if(!v.mapped && v.pieces.size()<=1)c.only_root=int(v.start.root);deferTrusted(std::move(c),&v);};return out;
+ out.open=[this,&v](IO&live,const Query&q,const Hidden*h,Random*,std::string name){need(&live==&io_,"classified foreign IO session");Hidden value;if(live.prover()){need(h,"classified opening missing private evaluation");value=*h;}else value.handle=q.evaluation;Claim c{name,v.id,value,q.point,v.padded,[this,&v](std::size_t j){return locate(layout_,v,j);}};if(!v.mapped && v.pieces.size()<=1)c.only_root=int(v.start.root);c.public_mapping=viewMappingSource(v);deferTrusted(std::move(c),&v);};return out;
 }
 void Commitments::defer(Claim c){
  need(!layout_.category_mode,"category untrusted raw Claim source: use verifier-owned view or deferBase rule");deferTrusted(std::move(c));
@@ -849,10 +956,10 @@ void Commitments::deferTrusted(Claim c,const void*descriptor,const StaticSourceM
    need(names_.count(c.id)==0,"classified duplicate claim");
    need(c.value.handle.session==session_,"R7 HiddenScalar session/role identity mismatch");
    prepareCategoryTerm(c,descriptor,source,indices);
-   Writer w;w.text(suite);w.text(identity_);w.text(c.id);w.text(c.map_id);w.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));w.raw(encode(c.value.handle));w.number(c.padded,8);for(auto&x:c.point)w.scalar(x);
+   Writer w;w.text(public_mapping_mode_?categoryInputSuite():suite);w.text(identity_);w.text(c.id);w.text(c.map_id);bindMappingSource(w,c);w.raw(encode(c.value.handle));w.number(c.padded,8);for(auto&x:c.point)w.scalar(x);
    bindPublic(io_,"Classified/defer/"+std::to_string(category_declarations_.size()),w.b);
    const auto begin=claims_.size();
-   category_declarations_.push_back({c.id,c.value,c.map_digest,begin,begin+1,{}});
+   category_declarations_.push_back({c.id,c.value,public_mapping_mode_?r1::hash(w.b):c.map_digest,begin,begin+1,{}});
    names_.insert(c.id);claims_.push_back(std::move(c));
   }catch(...){category_failed_=true;category_auth_.reset();throw;}return;
  }
@@ -871,10 +978,11 @@ void Commitments::deferNativeTerminal(const std::string&id,const std::vector<std
    return j>=indices.size()?Located{{},Fr(0),true}:Located{base->at(indices[j]),Fr(0),false};
   }};
   c.static_locator=true;
+  c.public_mapping=terminalMappingSource(indices,padded);
   deferTrusted(std::move(c),&indices,nullptr,&indices);
   return;
  }
- deferBaseMapped(id,indices.size(),padded,[&indices](std::size_t j){return indices.at(j);},h,q,&indices);
+ deferBaseMapped(id,indices.size(),padded,[&indices](std::size_t j){return indices.at(j);},h,q,&indices,terminalMappingSource(indices,padded));
 }
 void Commitments::deferSqueezedNativeTerminal(const std::string&id,
  const std::vector<const std::vector<std::uint32_t>*>&segments,std::size_t padded,
@@ -898,7 +1006,7 @@ void Commitments::deferSqueezedNativeTerminal(const std::string&id,
 void Commitments::deferSqueezedNativeTerminal(const std::string&id,const SegmentedTerminalMapping&mapping,
                                               const Hidden&h,const std::vector<Fr>&q){
  deferBaseMapped(id,mapping.actual(),mapping.padded(),
-                 [&mapping](std::size_t slot){return mapping.at(slot);},h,q,&mapping);
+                 [&mapping](std::size_t slot){return mapping.at(slot);},h,q,&mapping,segmentedMappingSource(mapping));
 }
 void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&endpoint,
                                                std::vector<WeightedNativeTerm> terms){
@@ -913,7 +1021,7 @@ void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&
   std::vector<Fr> coefficients;
   coefficients.reserve(terms.size());
   Writer declaration;
-  declaration.text("Classified/weighted-native-terminal/v1");
+  declaration.text(public_mapping_mode_?"Classified/weighted-native-terminal-public-mapping/v2":"Classified/weighted-native-terminal/v1");
   declaration.text(identity_);
   declaration.text(id);
   declaration.raw(encode(endpoint.handle));
@@ -931,6 +1039,7 @@ void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&
      return {base?base->at(at):baseCoordinate(layout_,at),Fr(0),false};
     }};
    c.static_locator=bool(base);
+   c.public_mapping=terminalMappingSource(*indices,term.padded);
    prepareCategoryTerm(c,indices,nullptr,base?indices:nullptr);
    declaration.text(c.id);
    declaration.number(indices->size(),8);
@@ -938,7 +1047,7 @@ void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&
    declaration.number(c.point.size());
    for(const auto&coordinate:c.point)declaration.scalar(coordinate);
    declaration.scalar(term.coefficient);
-   declaration.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));
+   bindMappingSource(declaration,c);
    coefficients.push_back(term.coefficient);
    claims_.push_back(std::move(c));
   }
@@ -949,9 +1058,20 @@ void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&
  }catch(...){category_failed_=true;category_auth_.reset();throw;}
 }
 
-void Commitments::deferBaseMapped(const std::string&id,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>index,const Hidden&h,const std::vector<Fr>&q,const void*descriptor){need(actual>0 && actual<=padded,"classified base claim shape");
- if(static_source_enabled_){auto base=staticBase();Claim c{id,"native-base/"+id,h,q,padded,[base,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};return {base->at(index(j)),Fr(0),false};}};c.static_locator=true;deferTrusted(std::move(c),descriptor);return;}
- deferTrusted({id,"native-base/"+id,h,q,padded,[this,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};auto at=index(j);need(at<baseSize(layout_),"classified base map out of bounds");return {baseCoordinate(layout_,at),Fr(0),false};}},descriptor);}
+void Commitments::deferBaseMapped(const std::string&id,std::size_t actual,std::size_t padded,
+                                  std::function<std::size_t(std::size_t)>index,const Hidden&h,
+                                  const std::vector<Fr>&q,const void*descriptor,Bytes public_mapping){
+ need(actual>0 && actual<=padded,"classified base claim shape");
+ auto base=static_source_enabled_?staticBase():nullptr;
+ Claim c{id,"native-base/"+id,h,q,padded,[this,base,index=std::move(index),actual](std::size_t j)->Located{
+  if(j>=actual)return {{},Fr(0),true};
+  const auto at=index(j);
+  need(at<baseSize(layout_),"classified base map out of bounds");
+  return {base?base->at(at):baseCoordinate(layout_,at),Fr(0),false};
+ }};
+ c.static_locator=bool(base);c.public_mapping=std::move(public_mapping);
+ deferTrusted(std::move(c),descriptor);
+}
 Digest Commitments::mapDigest(const Claim&c)const{auto started=processCPU();++auth_metrics_.map_calls;auth_metrics_.map_coordinates+=c.padded;MapHash h;const bool baseMapped=usesBaseCoordinates(c);for(std::size_t j=0;j<c.padded;++j){auto l=c.map(j);auth_metrics_.rowmajor_coordinate_lookups+=baseMapped && !l.constant;need(l.constant || (l.coordinate.root<roots_.size() && l.coordinate.index<roots_[l.coordinate.root].spec.actual),"classified map root/coordinate bounds");if(c.only_root>=0)need(!l.constant && l.bias.isZero() && l.coordinate.root==std::size_t(c.only_root),"classified invalid root-only map hint");h.append(l);}auto d=h.finish();auth_metrics_.map_cpu+=processCPU()-started;return d;}
 std::vector<Fr>Commitments::kernel(std::size_t k,const std::vector<Fr>&lambda)const{
  auto started=processCPU();++auth_metrics_.kernel_calls;auth_metrics_.kernel_peak_bytes=std::max<std::uint64_t>(auth_metrics_.kernel_peak_bytes,roots_.at(k).spec.padded*sizeof(Fr));std::vector<Fr>result(roots_.at(k).spec.padded,Fr(0));for(std::size_t i=0;i<claims_.size();++i){auto&c=claims_[i];if(c.only_root>=0 && std::size_t(c.only_root)!=k)continue;auth_metrics_.kernel_coordinates+=c.padded;auth_metrics_.weight_products+=c.padded;Weights w(c.point,&auth_metrics_);std::optional<MapHash> digest;if(!c.static_locator || c.map_id.rfind("native-base/",0)==0)digest.emplace();for(std::size_t j=0;j<c.padded;++j){auto l=c.map(j);if(digest)digest->append(l);if(!l.constant && l.coordinate.root==k){need(l.coordinate.index<roots_[k].spec.actual,"classified mapped coordinate outside actual root");result[l.coordinate.index]+=lambda[i]*w.at(j);}}if(digest)need(digest->finish()==c.map_digest,"classified source map changed after defer");}auth_metrics_.kernel_cpu+=processCPU()-started;if(opt2MetricsEnabled())std::cerr<<"OPT2_KERNEL {\"root\":"<<k<<",\"cpu_seconds\":"<<processCPU()-started<<"}\n";
@@ -978,6 +1098,20 @@ Commitments::~Commitments(){
    <<",\"frozen_file_storage_bytes\":"<<(category_auth_?category_auth_->store.bytes:0)
    <<",\"cache_payload_ram_bytes\":"<<m.template_cache_bytes<<",\"bias_descriptor_bytes\":"<<m.bias_descriptor_bytes
    <<",\"prepare_wall_seconds\":"<<m.map_wall<<"}\n";
+ }
+ if(public_mapping_mode_){
+  std::cerr<<"PUBLIC_MAPPING_ZERO_HASH {\"public_deterministic_templates\":"<<m.public_templates
+   <<",\"legacy_hashed_templates\":"<<m.hashed_templates
+   <<",\"compact_source_descriptors\":"<<m.compact_descriptors
+   <<",\"compact_descriptor_bytes\":"<<m.compact_descriptor_bytes
+   <<",\"mapping_coordinates_visited\":"<<m.map_coordinates
+   <<",\"canonical_record_encodes\":"<<m.canonical_record_encodes
+   <<",\"maphash_updates\":"<<m.maphash_updates<<",\"maphash_bytes\":"<<m.maphash_bytes
+   <<",\"mapping_hash_seconds\":"<<m.maphash_update_seconds
+   <<",\"mapping_build_seconds\":"<<m.map_wall<<",\"mapping_freeze_seconds\":"<<m.mapping_freeze_seconds
+   <<",\"mapping_file_bytes\":"<<(category_auth_?category_auth_->store.bytes:0)
+   <<",\"template_cache_hits\":"<<m.template_hits
+   <<",\"generic_callback_calls\":"<<m.generic_callbacks<<"}\n";
  }
  if(opt2MetricsEnabled()){
  if(layout_.category_mode)std::cerr<<"CATEGORY_MAPPING_TOTAL {\"complete_mapping_scans\":"<<m.map_calls<<",\"mapping_callback_calls\":"<<(m.map_coordinates-m.direct_map_coordinates)<<",\"frozen_RAM_claims\":"<<m.frozen_ram_claims<<",\"frozen_FILE_claims\":"<<m.frozen_file_claims<<",\"mapping_RAM_peak_bytes\":"<<m.mapping_ram_peak<<",\"mapping_file_peak_bytes\":"<<m.mapping_file_peak<<",\"prepare_wall_seconds\":"<<m.map_wall<<",\"K_wall_seconds\":"<<m.kernel_wall<<",\"endpoint_wall_seconds\":"<<m.endpoint_seconds<<",\"fallback_map_queries\":0}\n";

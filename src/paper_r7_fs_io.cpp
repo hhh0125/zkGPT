@@ -34,8 +34,16 @@ Bytes eventHeader(char tag,std::uint64_t sequence,const std::string&label,std::u
 }
 Bytes digestBytes(const Bytes&b){Hash h;h.add(b);return bytes(h.digest());}
 bool hexadecimal(const std::string&s){return s.size()==64 && std::all_of(s.begin(),s.end(),[](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');});}
-bool full12(const Binding&b){return b.proof_type=="Full12SqueezedDirect" || b.proof_type=="Full12SqueezedDirectAllMasked" || b.proof_type=="Full12Squeezed" || b.proof_type=="Full12SqueezedAllMasked" || b.proof_type=="Full12AllMasked" || b.proof_type=="Full12NativeMasked" || b.proof_type=="Full12" || b.proof_type=="Full12Unified" || b.proof_type=="Full12SingleHyrax";}
+const char* publicMappingSuite(const Binding&b){
+ if(b.proof_type=="Full12SqueezedPublicMapping")return squeezePublicFull12Suite;
+ if(b.proof_type=="Full12SqueezedAllMaskedPublicMapping")return squeezePublicAllMaskedFull12Suite;
+ if(b.proof_type=="Full12SqueezedDirectPublicMapping")return squeezeDirectPublicFull12Suite;
+ if(b.proof_type=="Full12SqueezedDirectAllMaskedPublicMapping")return squeezeDirectPublicAllMaskedFull12Suite;
+ return nullptr;
+}
+bool full12(const Binding&b){return publicMappingSuite(b) || b.proof_type=="Full12SqueezedDirect" || b.proof_type=="Full12SqueezedDirectAllMasked" || b.proof_type=="Full12Squeezed" || b.proof_type=="Full12SqueezedAllMasked" || b.proof_type=="Full12AllMasked" || b.proof_type=="Full12NativeMasked" || b.proof_type=="Full12" || b.proof_type=="Full12Unified" || b.proof_type=="Full12SingleHyrax";}
 const char* bindingSuite(const Binding&b){
+ if(const auto*value=publicMappingSuite(b))return value;
  if(b.proof_type=="Full12SqueezedDirect")return squeezeDirectFull12Suite;
  if(b.proof_type=="Full12SqueezedDirectAllMasked")return squeezeDirectAllMaskedFull12Suite;
  if(b.proof_type=="Full12Squeezed")return squeezeFull12Suite;

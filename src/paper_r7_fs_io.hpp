@@ -17,6 +17,10 @@ inline constexpr const char* squeezeFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIV
 inline constexpr const char* squeezeDirectFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-DIRECT-MATRIX-ENDPOINT-NATIVE-MASKED-SINGLE-HYRAX-v2";
 inline constexpr const char* squeezeDirectAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-DIRECT-MATRIX-ENDPOINT-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-v2";
 inline constexpr const char* squeezeAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-v1";
+inline constexpr const char* squeezePublicFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIVE-MASKED-SINGLE-HYRAX-PUBLIC-DETERMINISTIC-MAPPING-v2";
+inline constexpr const char* squeezePublicAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-PUBLIC-DETERMINISTIC-MAPPING-v2";
+inline constexpr const char* squeezeDirectPublicFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-DIRECT-MATRIX-ENDPOINT-NATIVE-MASKED-SINGLE-HYRAX-PUBLIC-DETERMINISTIC-MAPPING-v3";
+inline constexpr const char* squeezeDirectPublicAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-DIRECT-MATRIX-ENDPOINT-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-PUBLIC-DETERMINISTIC-MAPPING-v3";
 inline constexpr const char* hashSuite="SHA256-REJECT-LE32-NONZERO-v1";
 inline constexpr const char* verifiedStatus="FS_NIZK_CANDIDATE_VERIFIED";
 struct Binding {std::string proof_type,context,parameter_id;Bytes public_instance;};

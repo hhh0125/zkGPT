@@ -799,15 +799,22 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
  namespace ui=unified;auto started=std::chrono::steady_clock::now();
  need(!category_failed_ && layout_.category_mode && single_pc_ && sealed_ && tails_constrained_ && !authenticated_ && io_.session()==session_ && identity(layout_)==identity_ && x==single_x_,"category authentication lifecycle/statement");
  // C_U and the verifier-owned statement/map are fixed before r_X is sampled.
- Writer xb;xb.text(single::suite);xb.text(identity_);xb.number(x.size(),8);for(const auto&v:x)xb.scalar(v);bindPublic(io_,"CategoryInput/X-statement-and-seal",xb.b);
+ Writer xb;xb.text(categoryInputSuite());xb.text(identity_);xb.number(x.size(),8);for(const auto&v:x)xb.scalar(v);bindPublic(io_,"CategoryInput/X-statement-and-seal",xb.b);
  std::vector<Fr>rx;const auto padded=layout_.categories[0].padded;for(unsigned j=0;j<single::bits(padded);++j)rx.push_back(io_.coin("CategoryInput/X-query/"+std::to_string(j)));
  Weights wx(rx);Fr expected=0;for(std::size_t j=0;j<x.size();++j)expected+=wx.at(j)*x[j];
  auto spans=layout_.x_spans;auto xindex=[spans](std::size_t j){for(const auto&s:spans){if(j<s.count)return s.offset+j;j-=s.count;}throw std::runtime_error("category X trusted map omission");};
- deferBase("public/X-committed-consistency",x.size(),padded,xindex,publicHidden(io_,"CategoryInput/X-expected",expected),rx);
+ Bytes source;
+ if(public_mapping_mode_){
+  Writer descriptor;descriptor.text("Classified/public-deterministic-mapping/v1");
+  descriptor.text("bound-public-X-spans");descriptor.number(x.size(),8);descriptor.number(padded,8);
+  source=std::move(descriptor.b);
+ }
+ deferBaseMapped("public/X-committed-consistency",x.size(),padded,std::move(xindex),
+                 publicHidden(io_,"CategoryInput/X-expected",expected),rx,nullptr,std::move(source));
  need(names_.count("public/X-committed-consistency")==1 && !claims_.empty() && claims_.size()<=8192,"category mandatory X claim");
  auto tile_started=std::chrono::steady_clock::now();auto plan=categoryTiles(layout_);
  std::cerr<<"CATEGORY_TILE_DETAIL {\"tile_enumeration_count\":1,\"tiles\":"<<plan.size()<<",\"tile_mapping_time\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-tile_started).count()<<"}\n";std::vector<ui::Segment>segments;for(const auto&t:plan)segments.push_back(t.segment);
- Writer declaration;declaration.text(single::suite);declaration.text(identity_);declaration.number(category_declarations_.size());
+ Writer declaration;declaration.text(categoryInputSuite());declaration.text(identity_);declaration.number(category_declarations_.size());
  for(const auto&c:category_declarations_){declaration.text(c.id);declaration.raw(Bytes(c.digest.begin(),c.digest.end()));}
  // Tiles are derived local computation views; no tile commitment or independent
  // claim is ever sent. Their descriptor is bound as an execution consistency aid.
@@ -876,7 +883,7 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
  auto endpoint=[&](const std::vector<Fr>&q){auto endpoint_started=std::chrono::steady_clock::now();++auth_metrics_.endpoint_calls;auto compute=[&]()->Fr{if(fast_endpoint){auto out=categoryKernelEndpoint(q,rho,auth);if(out)return *out;}Fr out=0;for(std::size_t k=0;k<plan.size();++k){const auto&t=plan.at(k);std::vector<Fr>v(t.segment.padded);generate(k,v.data(),v.size());auto width=v.size();unsigned j=0;for(;width>1;width/=2,++j)for(std::size_t a=0;a<width/2;++a)v[a]=v[2*a]+q[j]*(v[2*a+1]-v[2*a]);out+=ui::selector(segments[k],q)*v[0];}return out;};auto result=compute();auth_metrics_.endpoint_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-endpoint_started).count();return result;};
  auto reduced=ui::reduce(io_,single_pc_->plan().domain,segments,initial,factors,endpoint,rng_,"UnifiedInput/sumcheck",state.get(),inputs,workers.get());if(state)state->report();state.reset();kernel->report();kernel.reset();
  single::open(io_,*single_pc_,{reduced.point,reduced.endpoints[0].handle},x,io_.prover()?&*single_secret_:nullptr,io_.prover()?&reduced.endpoints[0]:nullptr,rng_,"UnifiedInput/opening/C_U");
- Writer done;done.text(single::suite);done.text("public/X-committed-consistency");done.number(category_declarations_.size());bindPublic(io_,"CategoryInput/all-claims-authenticated",done.b);io_.coin("CategoryInput/all-claims-authenticated/ack");authenticated_=true;
+ Writer done;done.text(categoryInputSuite());done.text("public/X-committed-consistency");done.number(category_declarations_.size());bindPublic(io_,"CategoryInput/all-claims-authenticated",done.b);io_.coin("CategoryInput/all-claims-authenticated/ack");authenticated_=true;
  std::cerr<<"CATEGORY_INPUT {\"claims\":"<<category_declarations_.size()<<",\"category_count\":"<<single_pc_->plan().segments.size()<<",\"computation_tiles\":"<<plan.size()<<",\"storage_chunks\":"<<roots_.size()<<",\"K_tile_peak_bound_bytes\":33554432,\"full_witness_copy_bytes\":0,\"X_claim_authenticated\":true,\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<",\"production_gate\":\"BLOCKED_CRYPTOGRAPHIC_DESIGN\",\"may_enter_stage2\":false}\n";
 }
 }

@@ -203,8 +203,8 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
   applySqueezeCoverage(plan,*squeeze);
   const bool directMatrix=squeeze->mode!=SqueezeMode::ordinary && !squeeze->matrix_groups.empty();
   liveSuite=!directMatrix?
-   (masked::singleEnabled()?fs::squeezeAllMaskedFull12Suite:fs::squeezeFull12Suite):
-   (masked::singleEnabled()?fs::squeezeDirectAllMaskedFull12Suite:fs::squeezeDirectFull12Suite);
+   (masked::singleEnabled()?fs::squeezePublicAllMaskedFull12Suite:fs::squeezePublicFull12Suite):
+   (masked::singleEnabled()?fs::squeezeDirectPublicAllMaskedFull12Suite:fs::squeezeDirectPublicFull12Suite);
   phaseDetail("startup","squeeze-plan",phaseSeconds(squeezeStarted));
  }
 #endif
@@ -254,9 +254,9 @@ instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::sin
  startupPhase=PhaseClock::now();
  fs::Binding fsBinding{
 #ifdef R7_FS_FULL12
- (std::string_view(liveSuite)==fs::squeezeDirectAllMaskedFull12Suite)?"Full12SqueezedDirectAllMasked":
- (std::string_view(liveSuite)==fs::squeezeDirectFull12Suite)?"Full12SqueezedDirect":
- squeeze?(masked::singleEnabled()?"Full12SqueezedAllMasked":"Full12Squeezed"):
+ (std::string_view(liveSuite)==fs::squeezeDirectPublicAllMaskedFull12Suite)?"Full12SqueezedDirectAllMaskedPublicMapping":
+ (std::string_view(liveSuite)==fs::squeezeDirectPublicFull12Suite)?"Full12SqueezedDirectPublicMapping":
+ squeeze?(masked::singleEnabled()?"Full12SqueezedAllMaskedPublicMapping":"Full12SqueezedPublicMapping"):
           (masked::singleEnabled()?"Full12AllMasked":"Full12NativeMasked"),
 #else
  masked::singleEnabled()?"OneblockAllMasked":"OneblockNativeMasked",
