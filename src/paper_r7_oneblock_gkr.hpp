@@ -47,6 +47,15 @@ struct PendingGKR {
 PendingGKR runHiddenGKR(crypto::IO&,const layeredCircuit&,::prover* onlyP,
                        std::size_t sequence_length,crypto::Random* onlyP_random);
 
+namespace detail {
+void packedSqueezedParentValues(const layeredCircuit&,const SqueezedLayer&,
+                                const std::vector<std::vector<Fr>>&,std::vector<Fr>&);
+std::size_t publicGkrPredicates(const layer&,std::size_t,
+    const std::vector<Fr>&,const std::vector<Fr>&,const Fr&,const Fr&,const Fr&,
+    const std::vector<Fr>&,const std::vector<Fr>*,std::array<Fr,2>&,std::array<Fr,3>&,
+    const VirtualSqueezedLayer* =nullptr);
+}
+
 PendingGKR runSqueezedGKR(crypto::IO&,const layeredCircuit&,const CircuitSqueezePlan&,
                           ::prover* onlyP,crypto::Random* onlyP_random);
 

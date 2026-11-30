@@ -337,6 +337,65 @@ layer rebaseOrdinaryLayer(const layeredCircuit& graph, const CircuitSqueezePlan&
     return result;
 }
 
+VirtualSqueezedLayer::VirtualSqueezedLayer(const layeredCircuit& graph,const CircuitSqueezePlan& plan,
+                                           const SqueezedLayer& node) {
+    need(!node.matrix && !node.members.empty() && node.size && node.zero_start<=node.size,
+         "Virtual Squeeze ordinary shape");
+    const auto* parent=node.parent?&plan.at(node.parent):nullptr;
+    need(!parent || parent->members.size()==node.members.size(),"Virtual Squeeze parent geometry");
+    shape_.ty=graph.circuit.at(node.members.front().canonical).ty;
+    need(shape_.ty!=layerType::FFT && shape_.ty!=layerType::IFFT && shape_.ty!=layerType::DOT_PROD &&
+         shape_.ty!=layerType::FCONN,"Virtual Squeeze unsupported ordinary layer type");
+    shape_.size=node.size;
+    shape_.zero_start_id=node.zero_start;
+    shape_.bit_length=bitLength(node.size);
+    shape_.need_phase2=node.phase2;
+    members_.reserve(node.members.size());
+    std::array<std::size_t,2> master{};
+    std::size_t unary=0,binary=0,nonzeroAt=0,zeroAt=node.zero_start;
+    for (std::size_t i=0;i<node.members.size();++i) {
+        const auto& member=node.members[i];
+        const auto& canonical=graph.circuit.at(member.canonical);
+        const auto split=nonzero(canonical);
+        need(member.canonical && canonical.ty==shape_.ty && canonical.need_phase2==node.phase2 &&
+             member.nonzero_offset==nonzeroAt && member.zero_offset==zeroAt &&
+             split<=node.zero_start-nonzeroAt && canonical.size-split<=node.size-zeroAt,
+             "Virtual Squeeze canonical member output shape");
+        need(member.master_offset[0]==master[0] && member.master_offset[1]==master[1],
+             "Virtual Squeeze Master port offsets");
+        master[0]+=canonical.ori_id_u.size();
+        master[1]+=canonical.ori_id_v.size();
+        nonzeroAt+=split;
+        zeroAt+=canonical.size-split;
+        unary+=canonical.uni_gates.size();
+        binary+=canonical.bin_gates.size();
+        OutputRebase previous;
+        const bool previousU=canonical.bit_length_u[1]>=0, previousV=canonical.bit_length_v[1]>=0;
+        if (previousU || previousV) {
+            need(parent && parent->members[i].canonical+1==member.canonical,
+                 "Virtual Squeeze nonlocal predecessor");
+            const auto& source=parent->members[i];
+            const auto& predecessor=graph.circuit.at(source.canonical);
+            previous={predecessor.size,nonzero(predecessor),source.nonzero_offset,source.zero_offset};
+            if (previousU) shape_.size_u[1]=parent->size;
+            if (previousV) shape_.size_v[1]=parent->size;
+        }
+        members_.push_back({&canonical,member.canonical==1,
+                            {canonical.size,split,member.nonzero_offset,member.zero_offset},
+                            previous,member.master_offset,unary,binary});
+    }
+    need(nonzeroAt==node.zero_start && zeroAt==node.size && unary==node.unary_terms &&
+         binary==node.binary_terms && master[0]==node.master_size[0] && master[1]==node.master_size[1],
+         "Virtual Squeeze incomplete shape coverage");
+    shape_.size_u[0]=node.master_size[0];
+    shape_.size_v[0]=node.master_size[1];
+    for (unsigned source : {0u,1u}) {
+        shape_.bit_length_u[source]=bitLength(shape_.size_u[source]);
+        shape_.bit_length_v[source]=bitLength(shape_.size_v[source]);
+    }
+    shape_.updateSize();
+}
+
 std::string squeezedTerminalId(u32 node, unsigned port) {
     return "gkr/squeeze/layer/" + std::to_string(node) + "/terminal/" + std::to_string(port);
 }

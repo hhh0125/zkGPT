@@ -6,7 +6,9 @@
 #include "paper_r7_hyrax_a3.hpp"
 #include "paper_r7_stage2_opening.hpp"
 #include <prover.hpp>
+#include <chrono>
 #include <iostream>
+#include <tuple>
 #include <set>
 
 using namespace zkgpt::r7::oneblock;
@@ -145,6 +147,14 @@ void planBoundaries() {
     const auto materialized=rebaseOrdinaryLayer(first,firstPlan,firstPlan.layers.front());
     need(materialized.bin_gates[0].l == 0 && materialized.bin_gates[1].l == 0,
          "first-layer binary tags must resolve to Master");
+    const VirtualSqueezedLayer firstView(first,firstPlan,firstPlan.layers.front());
+    std::size_t firstIndex=0;
+    firstView.forEachBinary(0,firstView.binaryCount(),[&](const binGate& gate){
+        const auto& expected=materialized.bin_gates.at(firstIndex++);
+        need(gate.l==0 && gate.g==expected.g && gate.u==expected.u && gate.v==expected.v && gate.sc==expected.sc,
+             "Virtual Squeeze first-layer tags must resolve to Master");
+    });
+    need(firstIndex==materialized.bin_gates.size(),"Virtual Squeeze first-layer binary coverage");
 
     auto singlePort=matrixFixture(1);
     auto& consumer=singlePort.circuit[2];
@@ -162,6 +172,167 @@ void planBoundaries() {
         rejected=std::string(error.what()).find("both output claims")!=std::string::npos;
     }
     need(rejected, "single-port matrix consumer must fail in planning");
+}
+
+layeredCircuit sourceTagFixture() {
+    layeredCircuit graph;
+    graph.init(0,5);
+    auto& master=graph.circuit[0];
+    master.ty=layerType::INPUT;
+    master.size=16;
+    master.bit_length=4;
+    for(u32 i=0;i<2;++i){
+        const u32 predecessor=2*i+1;
+        const u32 offset=i*8;
+        auto& parent=graph.circuit[predecessor];
+        parent.ty=layerType::ADD_BIAS;
+        parent.size=2;
+        parent.bit_length=1;
+        parent.zero_start_id=1;
+        parent.uni_gates.emplace_back(0,offset,0,1);
+        parent.uni_gates.emplace_back(1,offset+1,0,0);
+        auto& child=graph.circuit[predecessor+1];
+        child.ty=layerType::ADD_BIAS;
+        child.size=2;
+        child.bit_length=1;
+        child.zero_start_id=0;
+        child.need_phase2=true;
+        child.uni_gates.emplace_back(0,offset+2,0,7);
+        child.uni_gates.emplace_back(1,1,predecessor,-1);
+        child.bin_gates.emplace_back(0,offset+3,offset+4,2,0);
+        child.bin_gates.emplace_back(1,0,1,-3,1);
+        child.bin_gates.emplace_back(1,1,offset+5,1,2);
+    }
+    graph.initSubset();
+    return graph;
+}
+
+void virtualGates() {
+    using zkgpt::r7::crypto::need;
+    auto graph=sourceTagFixture();
+    const auto plan=buildSqueezePlan(graph,1,SqueezeMode::full);
+    std::set<u8> tags;
+    for(const auto&node:plan.layers){
+        const auto reference=rebaseOrdinaryLayer(graph,plan,node);
+        const VirtualSqueezedLayer view(graph,plan,node);
+        const auto& shape=view.shape();
+        need(shape.uni_gates.empty() && shape.bin_gates.empty() && shape.ori_id_u.empty() && shape.ori_id_v.empty()
+          && shape.size==reference.size && shape.zero_start_id==reference.zero_start_id
+          && shape.max_bl_u==reference.max_bl_u && shape.max_bl_v==reference.max_bl_v
+          && shape.need_phase2==reference.need_phase2,"Virtual Squeeze public shape differs");
+        for(unsigned branch:{0u,1u})
+            need(shape.size_u[branch]==reference.size_u[branch] && shape.size_v[branch]==reference.size_v[branch],
+                 "Virtual Squeeze port shape differs");
+        std::size_t next=0;
+        for(std::size_t begin=0;begin<view.unaryCount();begin+=3)
+            view.forEachUnary(begin,std::min(begin+3,view.unaryCount()),[&](const uniGate& actual){
+                const auto& expected=reference.uni_gates.at(next++);
+                need(std::tie(actual.g,actual.u,actual.lu,actual.sc)==std::tie(expected.g,expected.u,expected.lu,expected.sc),
+                    "Virtual Squeeze unary gate differs");
+            });
+        need(next==reference.uni_gates.size(),"Virtual Squeeze missing unary gates");
+        next=0;
+        for(std::size_t begin=0;begin<view.binaryCount();begin+=4)
+            view.forEachBinary(begin,std::min(begin+4,view.binaryCount()),[&](const binGate& actual){
+                const auto& expected=reference.bin_gates.at(next++);
+                need(std::tie(actual.g,actual.u,actual.v,actual.l,actual.sc)==
+                     std::tie(expected.g,expected.u,expected.v,expected.l,expected.sc),"Virtual Squeeze binary gate differs");
+                tags.insert(actual.l);
+            });
+        need(next==reference.bin_gates.size(),"Virtual Squeeze missing binary gates");
+    }
+    need(tags==std::set<u8>{0,1,2},"Virtual Squeeze all binary source tags");
+}
+
+void virtualPredicates(bool benchmark) {
+    using namespace zkgpt::r7::crypto;
+    using Clock=std::chrono::steady_clock;
+    auto graph=sourceTagFixture();
+    if(benchmark){
+        for(auto& layer:graph.circuit){
+            const auto unary=layer.uni_gates;
+            const auto binary=layer.bin_gates;
+            for(unsigned j=0;j<32768;++j){
+                layer.uni_gates.insert(layer.uni_gates.end(),unary.begin(),unary.end());
+                layer.bin_gates.insert(layer.bin_gates.end(),binary.begin(),binary.end());
+            }
+        }
+    }
+    const auto plan=buildSqueezePlan(graph,1,SqueezeMode::full);
+    for(unsigned sample=0;sample<(benchmark?5u:1u);++sample){
+        double referenceSeconds=0,virtualSeconds=0,refBuild=0,virtualBuild=0;
+        std::size_t refCapacity=0,virtualCapacity=0;
+        for(const auto&node:plan.layers){
+            auto start=Clock::now();
+            const auto reference=rebaseOrdinaryLayer(graph,plan,node);
+            refBuild+=std::chrono::duration<double>(Clock::now()-start).count();
+            start=Clock::now();
+            const VirtualSqueezedLayer view(graph,plan,node);
+            virtualBuild+=std::chrono::duration<double>(Clock::now()-start).count();
+            const std::vector<Fr> g0(reference.bit_length,Fr(sample+3));
+            const std::vector<Fr> g1(reference.bit_length,Fr(sample+5));
+            const std::vector<Fr> u(reference.max_bl_u,Fr(sample+11));
+            const std::vector<Fr> v(reference.max_bl_v,Fr(sample+13));
+            auto evaluate=[&](const layer&shape,const VirtualSqueezedLayer* virtualLayer, double&seconds){
+                std::array<Fr,2> uni{};
+                std::array<Fr,3> bin{};
+                const auto begin=Clock::now();
+                detail::publicGkrPredicates(shape,node.id,g0,g1,Fr(2),Fr(3),Fr(17),u,
+                                           shape.need_phase2?&v:nullptr,uni,bin,virtualLayer);
+                seconds+=std::chrono::duration<double>(Clock::now()-begin).count();
+                return std::make_pair(uni,bin);
+            };
+            const auto first=sample%2?evaluate(view.shape(),&view,virtualSeconds):
+                                       evaluate(reference,nullptr,referenceSeconds);
+            const auto second=sample%2?evaluate(reference,nullptr,referenceSeconds):
+                                        evaluate(view.shape(),&view,virtualSeconds);
+            need(first==second,"Virtual Squeeze wiring predicate differs");
+            refCapacity+=reference.uni_gates.capacity()*sizeof(uniGate)+reference.bin_gates.capacity()*sizeof(binGate)+
+             (reference.ori_id_u.capacity()+reference.ori_id_v.capacity())*sizeof(u32);
+            virtualCapacity+=view.descriptorBytes();
+        }
+        if(benchmark)std::cout<<"VIRTUAL_SAMPLE {\"ordinal\":"<<sample+1
+            <<",\"materialized_predicate_seconds\":"<<referenceSeconds
+            <<",\"virtual_predicate_seconds\":"<<virtualSeconds
+            <<",\"materialized_rebase_seconds\":"<<refBuild<<",\"virtual_rebase_seconds\":"<<virtualBuild
+            <<",\"materialized_gate_and_index_bytes\":"<<refCapacity
+            <<",\"virtual_descriptor_bytes\":"<<virtualCapacity<<"}\n";
+    }
+}
+
+void virtualParentValues() {
+    using namespace zkgpt::r7::crypto;
+    const auto graph=sourceTagFixture();
+    const auto plan=buildSqueezePlan(graph,1,SqueezeMode::full);
+    const auto& parent=plan.at(plan.layers.back().parent);
+    std::vector<std::vector<Fr>> values(graph.size);
+    values[1]={Fr(12),Fr(37),Fr(100)};
+    values[3]={Fr(13),Fr(39),Fr(200)};
+    std::vector<Fr> packed;
+    detail::packedSqueezedParentValues(graph,parent,values,packed);
+    need(packed==std::vector<Fr>{Fr(12),Fr(13),Fr(37),Fr(39)},"Virtual Squeeze packed predecessor/nonzero/zero layout");
+}
+
+void virtualLifecycle() {
+    using zkgpt::r7::crypto::need;
+    auto graph=sourceTagFixture();
+    const auto plan=buildSqueezePlan(graph,1,SqueezeMode::full);
+    const VirtualSqueezedLayer view(graph,plan,plan.layers.back());
+    for(unsigned attempt=0;attempt<2;++attempt){
+        {
+            const auto scratch=rebaseOrdinaryLayer(graph,plan,plan.layers.back());
+            need(scratch.bin_gates.size()==view.binaryCount(),"test lifecycle fixture");
+        }
+        auto count=0u;
+        view.forEachBinary(0,view.binaryCount(),[&](const auto&){++count;});
+        need(count==view.binaryCount(),"Virtual Squeeze borrowed span lifecycle");
+    }
+    auto wrong=plan.layers.back();
+    ++wrong.master_size[0];
+    bool rejected=false;
+    try {(void)VirtualSqueezedLayer(graph,plan,wrong);}
+    catch(const std::runtime_error&){rejected=true;}
+    need(rejected,"Virtual Squeeze invalid shape accepted");
 }
 
 void proveFixture(const std::string& mode, const std::string& path, SqueezeMode squeeze) {
@@ -288,6 +459,12 @@ int main(int argc, char** argv) {
         } else if (argc == 4) {
             proveFixture(argv[1], argv[2], std::string(argv[3]) == "full" ? SqueezeMode::full : SqueezeMode::matrix);
         } else if (argc == 2) {
+            const std::string mode(argv[1]);
+            if(mode=="virtual-gates"){virtualGates();return 0;}
+            if(mode=="virtual-predicate"){virtualPredicates(false);return 0;}
+            if(mode=="virtual-bench"){virtualPredicates(true);return 0;}
+            if(mode=="virtual-parent"){virtualParentValues();return 0;}
+            if(mode=="virtual-lifecycle"){virtualLifecycle();return 0;}
             auto artifacts = zkgpt::r7::buildR6PublicArtifacts(12);
             auto plan = buildSqueezePlan(artifacts->graph(), artifacts->plan().shape.sequence_length, SqueezeMode::full);
             writeSqueezePlan(std::cout, plan);

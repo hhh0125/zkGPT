@@ -50,7 +50,7 @@ class SqueezedLayerOracle {
  std::vector<Fr>& master_;std::vector<Fr>* parent_;::prover oracle_;
  public:
  SqueezedLayerOracle(const layer&master,const layer*parent,const layer&current,
-                      std::vector<Fr>&masterValues,std::vector<Fr>*parentValues)
+                      std::vector<Fr>&masterValues,std::vector<Fr>*parentValues,layer* ownedWiring)
   :master_(masterValues),parent_(parentValues){
   need(bool(parent)==bool(parent_),"GKR arithmetic predecessor layout");
   oracle_.C.init(0,4);oracle_.val.resize(4);
@@ -59,7 +59,8 @@ class SqueezedLayerOracle {
    auto&previous=oracle_.C.circuit[1];
    previous.size=parent->size;previous.bit_length=parent->bit_length;previous.ty=parent->ty;
   }
-  oracle_.C.circuit[2]=current;
+  if(ownedWiring)oracle_.C.circuit[2]=std::move(*ownedWiring);
+  else oracle_.C.circuit[2]=current;
   auto&seed=oracle_.C.circuit[3];seed.ty=layerType::PLACE_HOLDER;seed.size=seed.zero_start_id=1;seed.bit_length=0;
   oracle_.val[0].swap(master_);if(parent_)oracle_.val[1].swap(*parent_);
  }
@@ -90,11 +91,15 @@ void zeroCarry(IO&io,const Hidden&previous,const Hidden&u1,const Hidden&v1,Rando
  sigma(io,relation,io.prover()?&h:nullptr,rng);
 }
 
+} // namespace
+
 // The public wiring relation is identical to computePredicates/finalPredicateValue
 // in frozen gkr_verifier.cpp. P's witness and P's predicate values never enter it.
-void predicates(const layer&l,std::size_t id,const std::vector<Fr>&g0,const std::vector<Fr>&g1,
+std::size_t detail::publicGkrPredicates(
+                const layer&l,std::size_t id,const std::vector<Fr>&g0,const std::vector<Fr>&g1,
                 const Fr&alpha,const Fr&weight_beta,const Fr&zero_scale,const std::vector<Fr>&u,
-                const std::vector<Fr>*v,std::array<Fr,2>&uni,std::array<Fr,3>&bin){
+                const std::vector<Fr>*v,std::array<Fr,2>&uni,std::array<Fr,3>&bin,
+                const VirtualSqueezedLayer* virtualLayer){
  using namespace detail;
  const auto started = GkrClock::now();
  auto& workers = nativeWorkers();
@@ -117,15 +122,16 @@ void predicates(const layer&l,std::size_t id,const std::vector<Fr>&g0,const std:
   std::size_t nonzero_binary = 0, gu_products = 0;
  };
  std::array<Partial,NativeWorkers::capacity> partial;
- const auto unary_count = nativeRanges(l.uni_gates.size(),workers,8192,
+ const auto unary_count = nativeRanges(virtualLayer?virtualLayer->unaryCount():l.uni_gates.size(),workers,8192,
   [&](std::size_t k,std::size_t begin,std::size_t end) {
-   for (auto j = begin; j < end; ++j) {
-    const auto& gate = l.uni_gates[j];
+   const auto consume=[&](const uniGate& gate){
     if (gate.g >= bg.size() || gate.u >= bu.size())
      need(false,"Oneblock GKR public unary gate index");
     if (gate.sc != 0)
      addScaled(partial[k].unary[gate.lu != 0], bg[gate.g]*bu[gate.u], gate.sc);
-   }
+   };
+   if(virtualLayer)virtualLayer->forEachUnary(begin,end,consume);
+   else for(auto j=begin;j<end;++j)consume(l.uni_gates[j]);
   });
  for (unsigned k = 0; k < unary_count; ++k)
   for (unsigned j = 0; j < 2; ++j) uni[j] += partial[k].unary[j];
@@ -138,23 +144,22 @@ void predicates(const layer&l,std::size_t id,const std::vector<Fr>&g0,const std:
  };
  if (!v) {
   report(0,0);
-  return;
+  return (bg.capacity()+bu.capacity())*sizeof(Fr);
  }
  domain(l.max_bl_v);
  need(v->size() >= unsigned(l.max_bl_v), "Oneblock GKR public predicate point dimension");
  gkrBeta(bv, unsigned(l.max_bl_v), v->begin(), F_ONE, {}, F_ZERO, workers,
          std::size_t(-1), F_ONE);
  for (auto& x : uni) x *= bv[0];
- const auto binary_count = nativeRanges(l.bin_gates.size(),workers,8192,
+ const auto binary_count = nativeRanges(virtualLayer?virtualLayer->binaryCount():l.bin_gates.size(),workers,8192,
   [&](std::size_t k,std::size_t begin,std::size_t end) {
    u32 last_g = std::numeric_limits<u32>::max(), last_u = 0;
    Fr gu = 0;
    std::size_t active = 0, products = 0;
-   for (auto j = begin; j < end; ++j) {
-    const auto& gate = l.bin_gates[j];
+   const auto consume=[&](const binGate& gate){
     if (gate.g >= bg.size() || gate.u >= bu.size() || gate.v >= bv.size() || gate.l > 2)
      need(false,"Oneblock GKR public binary gate index");
-    if (gate.sc == 0) continue;
+    if (gate.sc == 0)return;
     ++active;
     if (gate.g != last_g || gate.u != last_u) {
      ++products;
@@ -163,7 +168,9 @@ void predicates(const layer&l,std::size_t id,const std::vector<Fr>&g0,const std:
      last_u = gate.u;
     }
     addScaled(partial[k].binary[gate.l], gu*bv[gate.v], gate.sc);
-   }
+   };
+   if(virtualLayer)virtualLayer->forEachBinary(begin,end,consume);
+   else for(auto j=begin;j<end;++j)consume(l.bin_gates[j]);
    partial[k].nonzero_binary = active;
    partial[k].gu_products = products;
   });
@@ -173,6 +180,37 @@ void predicates(const layer&l,std::size_t id,const std::vector<Fr>&g0,const std:
   reused += partial[k].nonzero_binary - partial[k].gu_products;
  }
  report(binary_count,reused);
+ return (bg.capacity()+bu.capacity()+bv.capacity())*sizeof(Fr);
+}
+
+namespace {
+
+struct GkrScratchProfile {
+ std::size_t unaryBytes=0,binaryBytes=0,masterIndexBytes=0,parentBytes=0,parentElements=0,parentCalls=0,
+             betaBytes=0,matrixBytes=0,workspacePeak=0,virtualBytes=0,allocationCount=0,
+             allocatedBytes=0,peak=0,layerBytes=0;
+ double rebaseSeconds=0,parentSeconds=0;
+ void allocate(std::size_t bytes,std::size_t allocations=1){
+  if(bytes){allocatedBytes+=bytes;allocationCount+=allocations;}
+ }
+ template<class T>std::size_t allocate(const std::vector<T>&buffer){
+  const auto bytes=buffer.capacity()*sizeof(T);
+  allocate(bytes);
+  return bytes;
+ }
+ void observe(std::size_t workspace,std::size_t temporary=0){
+  workspacePeak=std::max(workspacePeak,workspace);
+  peak=std::max(peak,layerBytes+workspace+temporary);
+ }
+};
+
+std::size_t polynomialWorkspace(const ::prover* arithmetic){
+ if(!arithmetic)return 0;
+ std::size_t capacity=0;
+ for(unsigned i:{0u,1u})
+  capacity+=arithmetic->mult_array[i].capacity()+arithmetic->V_mult[i].capacity()+
+            arithmetic->tmp_mult_array[i].capacity()+arithmetic->tmp_V_mult[i].capacity();
+ return capacity*sizeof(linear_poly);
 }
 
 void finalRelation(IO&io,const Hidden&previous,const std::array<Hidden,4>&end,const std::array<Fr,2>&uni,
@@ -228,7 +266,9 @@ std::array<Hidden,4> ordinary(IO&io,const layer&master,const layer*parent,const 
                               const std::vector<Fr>&g0,const std::vector<Fr>&g1,
                               const Fr&alpha,const Fr&weight_beta,const Fr&zero_scale,Hidden previous,
                               std::vector<Fr>&u,std::vector<Fr>&v,Random*rng,
-                              const std::string&role,PendingGKR&pending){
+                              const std::string&role,PendingGKR&pending,
+                              const VirtualSqueezedLayer* virtualLayer=nullptr,layer* ownedWiring=nullptr,
+                              GkrScratchProfile* scratch=nullptr){
  std::array<Hidden,4>end;
    // Native ordinary phases all contain at least one variable. The frozen P
    // finalizer indexes round-1 and cannot represent an empty phase through its
@@ -237,17 +277,19 @@ std::array<Hidden,4> ordinary(IO&io,const layer&master,const layer*parent,const 
    domain(l.max_bl_u);if(l.need_phase2)domain(l.max_bl_v);
    need(!alpha.isZero() || !weight_beta.isZero(),"Oneblock GKR nonzero layer has no authenticated output claim");
    std::unique_ptr<SqueezedLayerOracle>view;::prover*arithmetic=nullptr;
-   if(io.prover())executePrivateWitness([&]{view=std::make_unique<SqueezedLayerOracle>(master,parent,l,*masterValues,parentValues);arithmetic=&view->start(g0,g1,alpha,weight_beta);});
+   if(io.prover())executePrivateWitness([&]{view=std::make_unique<SqueezedLayerOracle>(master,parent,l,*masterValues,parentValues,ownedWiring);arithmetic=&view->start(g0,g1,alpha,weight_beta);});
    using Clock=std::chrono::steady_clock;
    std::array<double,8> elapsed{};
    auto measureOp=[&](unsigned op,const auto&fn){
     auto start=Clock::now();fn();elapsed[op]+=std::chrono::duration<double>(Clock::now()-start).count();
    };
+   const auto trackWorkspace=[&]{if(scratch)scratch->observe(polynomialWorkspace(arithmetic));};
    Fr last=0;u.resize(unsigned(l.max_bl_u));
    {
    native_masked::PhaseMeasure measure{role+"/phase1",io.prover()};
    native_masked::Mask mask(io,unsigned(l.max_bl_u),previous,rng,role+"/phase1/masked",measure);
    if(io.prover())measureOp(0,[&]{executePrivateWitness([&]{arithmetic->sumcheckInitPhase1(zero_scale,id);});});
+   trackWorkspace();
    for(unsigned j=0;j<unsigned(l.max_bl_u);++j){
     quadratic_poly polynomial;if(io.prover())measureOp(1,[&]{executePrivateWitness([&]{polynomial=arithmetic->sumcheckUpdate1(last);});});
     last=u[j]=mask.round(io,{polynomial.c,polynomial.b,polynomial.a});
@@ -263,6 +305,7 @@ std::array<Hidden,4> ordinary(IO&io,const layer&master,const layer*parent,const 
     native_masked::PhaseMeasure measure{role+"/phase2",io.prover()};
     native_masked::Mask mask(io,unsigned(l.max_bl_v),previous,rng,role+"/phase2/masked",measure);
     v.resize(unsigned(l.max_bl_v));last=0;if(io.prover())measureOp(3,[&]{executePrivateWitness([&]{arithmetic->sumcheckInitPhase2(id);});});
+    trackWorkspace();
     for(unsigned j=0;j<unsigned(l.max_bl_v);++j){
      quadratic_poly polynomial;if(io.prover())measureOp(4,[&]{executePrivateWitness([&]{polynomial=arithmetic->sumcheckUpdate2(last);});});
      last=v[j]=mask.round(io,{polynomial.c,polynomial.b,polynomial.a});
@@ -273,7 +316,18 @@ std::array<Hidden,4> ordinary(IO&io,const layer&master,const layer*parent,const 
    }
    end[2]=l.need_phase2 && l.bit_length_v[0]>=0?exchangeHidden(io,role+"/final/v0",v0,rng):known(io,role+"/final/v0",Fr(0));
    end[3]=l.need_phase2 && l.bit_length_v[1]>=0?exchangeHidden(io,role+"/final/v1",v1,rng):known(io,role+"/final/v1",Fr(0));
-   std::array<Fr,2>uni;std::array<Fr,3>bin;measureOp(6,[&]{predicates(l,id,g0,g1,alpha,weight_beta,zero_scale,u,l.need_phase2?&v:nullptr,uni,bin);});
+   std::array<Fr,2>uni;
+   std::array<Fr,3>bin;
+   measureOp(6,[&]{
+    const auto& wiring=ownedWiring?arithmetic->C.circuit[2]:l;
+    const auto bytes=detail::publicGkrPredicates(wiring,id,g0,g1,alpha,weight_beta,zero_scale,u,
+                                              l.need_phase2?&v:nullptr,uni,bin,virtualLayer);
+    if(scratch){
+     scratch->betaBytes+=bytes;
+     scratch->allocate(bytes,l.need_phase2?3:2);
+     scratch->observe(polynomialWorkspace(arithmetic),bytes);
+    }
+   });
    measureOp(7,[&]{finalRelation(io,previous,end,uni,bin,rng,role);});
    std::cerr<<"ORDINARY_GKR_V3 {\"layer\":"<<id<<",\"prover\":"<<(io.prover()?"true":"false")
      <<",\"phase1_init\":"<<elapsed[0]<<",\"phase1_polynomial_fold\":"<<elapsed[1]
@@ -382,18 +436,22 @@ void ordinaryTerminal(IO&io, PendingGKR&pending, const SqueezedLayer&node, const
  pending.terminals.push_back(std::move(term));
 }
 
-void packedParentValues(const layeredCircuit&graph,const SqueezedLayer&node,const ::prover&p,
-                        std::vector<Fr>&out){
+} // namespace
+
+void detail::packedSqueezedParentValues(const layeredCircuit&graph,const SqueezedLayer&node,
+                                       const std::vector<std::vector<Fr>>&valuesByLayer,std::vector<Fr>&out){
  out.resize(node.size);
  for(const auto&m:node.members){
   const auto&l=graph.circuit.at(m.canonical);
-  const auto&values=p.val.at(m.canonical);
+  const auto&values=valuesByLayer.at(m.canonical);
   const auto split=std::min(l.zero_start_id,l.size);
   need(values.size()>=l.size,"Squeezed parent witness shape");
   std::copy_n(values.begin(),split,out.begin()+m.nonzero_offset);
   std::copy_n(values.begin()+split,l.size-split,out.begin()+m.zero_offset);
  }
 }
+
+namespace {
 
 struct MatrixLane {
  u32 canonical;
@@ -405,7 +463,7 @@ struct MatrixLane {
 
 void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&plan,
                    const SqueezedMatrices&group,const std::vector<std::optional<SqueezeCarry>>&carry,
-                   ::prover*p,Random*rng,PendingGKR&pending){
+                   ::prover*p,Random*rng,PendingGKR&pending,GkrScratchProfile&scratch){
  const auto role="Oneblock/GKR/squeeze/matrix-group/"+std::to_string(group.id);
  const auto rowBits=bits(group.rows),columnBits=bits(group.columns),innerBits=bits(group.inner);
  const auto lanesWidth=2*group.padded_members;
@@ -475,12 +533,21 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
  const auto start=Clock::now();
  detail::MatrixArithmetic arithmetic;
  if(io.prover()){
-  for(auto&factor:arithmetic.values)factor.assign(width,Fr(0));
+  std::size_t factorsBytes=0;
+  for(auto&factor:arithmetic.values){
+   factor.assign(width,Fr(0));
+   factorsBytes+=scratch.allocate(factor);
+  }
+  scratch.matrixBytes+=factorsBytes;
+  scratch.observe(0,factorsBytes);
   for(auto&lane:lanes){
    const auto&l=graph.circuit.at(lane.canonical);
    const auto rows=r1::weights(lane.row),columns=r1::weights(lane.column);
    detail::MatrixArithmetic contraction;
    contraction.materialize(group.inner,p->val[0],l.ori_id_u,rows,l.ori_id_v,columns);
+   const auto contractionBytes=scratch.allocate(contraction.values[0])+scratch.allocate(contraction.values[1]);
+   scratch.matrixBytes+=contractionBytes;
+   scratch.observe(0,factorsBytes+contractionBytes);
    for(std::size_t k=0;k<group.inner;++k){
     arithmetic.values[0][lane.offset+k]=lane.weight*contraction.values[0][k];
     arithmetic.values[1][lane.offset+k]=contraction.values[1][k];
@@ -548,6 +615,7 @@ PendingGKR runSqueezedGKR(IO&io,const layeredCircuit&graph,const CircuitSqueezeP
  bindPublic(io,"Oneblock/GKR/squeeze-plan",binding.b);
  checked(io,"gkr/squeeze/plan");
  PendingGKR pending;
+ GkrScratchProfile scratch;
  std::vector<std::optional<SqueezeCarry>> carry(plan.layers.size()+1);
  for(auto it=plan.layers.rbegin();it!=plan.layers.rend();++it){
   const auto&node=*it;
@@ -575,7 +643,28 @@ PendingGKR runSqueezedGKR(IO&io,const layeredCircuit&graph,const CircuitSqueezeP
    }
    need(input.has_value(),"Squeezed nonzero layer without an authenticated carry");
    const auto zeroScale=node.zero_start<node.size?io.coin(role+"/zero-scale"):Fr(1);
-   auto packed=rebaseOrdinaryLayer(graph,plan,node);
+   using Clock=std::chrono::steady_clock;
+   const auto rebaseStarted=Clock::now();
+   std::optional<layer> packed;
+   std::optional<VirtualSqueezedLayer> virtualLayer;
+   if(io.prover()){
+    packed.emplace(rebaseOrdinaryLayer(graph,plan,node));
+    const auto unary=scratch.allocate(packed->uni_gates);
+    const auto binary=scratch.allocate(packed->bin_gates);
+    const auto master=scratch.allocate(packed->ori_id_u)+scratch.allocate(packed->ori_id_v);
+    scratch.unaryBytes+=unary;
+    scratch.binaryBytes+=binary;
+    scratch.masterIndexBytes+=master;
+    scratch.layerBytes=unary+binary+master;
+   }else{
+    virtualLayer.emplace(graph,plan,node);
+    const auto bytes=virtualLayer->descriptorBytes();
+    scratch.allocate(bytes);
+    scratch.virtualBytes+=bytes;
+    scratch.layerBytes=bytes;
+   }
+   scratch.rebaseSeconds+=std::chrono::duration<double>(Clock::now()-rebaseStarted).count();
+   const auto& shape=packed?*packed:virtualLayer->shape();
    layer parent;
    std::vector<Fr> previousValues;
    if(node.parent){
@@ -583,22 +672,34 @@ PendingGKR runSqueezedGKR(IO&io,const layeredCircuit&graph,const CircuitSqueezeP
     parent.ty=graph.circuit.at(source.members.front().canonical).ty;
     parent.size=source.size;
     parent.bit_length=ceilPow2BitLength(parent.size);
-    if(io.prover())executePrivateWitness([&]{packedParentValues(graph,source,*p,previousValues);});
+    if(io.prover()){
+     const auto parentStarted=Clock::now();
+     executePrivateWitness([&]{detail::packedSqueezedParentValues(graph,source,p->val,previousValues);});
+     const auto bytes=scratch.allocate(previousValues);
+     ++scratch.parentCalls;
+     scratch.parentElements+=previousValues.size();
+     scratch.parentBytes+=bytes;
+     scratch.layerBytes+=bytes;
+     scratch.parentSeconds+=std::chrono::duration<double>(Clock::now()-parentStarted).count();
+    }
    }
    std::vector<Fr>u,v;
-   auto endpoints=ordinary(io,graph.circuit.front(),node.parent?&parent:nullptr,packed,node.id,
+   scratch.observe(0);
+   auto endpoints=ordinary(io,graph.circuit.front(),node.parent?&parent:nullptr,shape,node.id,
      io.prover()?&p->val[0]:nullptr,io.prover() && node.parent?&previousValues:nullptr,
-     input->point_u,input->point_v,input->alpha,input->beta,zeroScale,input->combined,u,v,rng,role,pending);
-   ordinaryTerminal(io,pending,node,packed,0,u,endpoints[0],role);
-   if(packed.need_phase2)ordinaryTerminal(io,pending,node,packed,1,v,endpoints[2],role);
+     input->point_u,input->point_v,input->alpha,input->beta,zeroScale,input->combined,u,v,rng,role,pending,
+     virtualLayer?&*virtualLayer:nullptr,packed?&*packed:nullptr,&scratch);
+   scratch.layerBytes=0;
+   ordinaryTerminal(io,pending,node,shape,0,u,endpoints[0],role);
+   if(shape.need_phase2)ordinaryTerminal(io,pending,node,shape,1,v,endpoints[2],role);
    Writer finals;
    for(const auto&h:endpoints)finals.raw(encode(h.handle));
    bindPublic(io,role+"/final-handles",finals.b);
    if(node.parent){
     need(!carry[node.parent],"Squeezed layer has multiple consuming groups");
     SqueezeCarry result;
-    result.alpha=packed.bit_length_u[1]>=0?io.coin(role+"/alpha"):Fr(0);
-    result.beta=packed.bit_length_v[1]>=0?io.coin(role+"/beta"):Fr(0);
+    result.alpha=shape.bit_length_u[1]>=0?io.coin(role+"/alpha"):Fr(0);
+    result.beta=shape.bit_length_v[1]>=0?io.coin(role+"/beta"):Fr(0);
     result.u=endpoints[1];result.v=endpoints[3];
     result.combined=derived(io,role+"/carry",{result.u,result.v},{result.alpha,result.beta});
     result.point_u=std::move(u);result.point_v=std::move(v);
@@ -611,11 +712,40 @@ PendingGKR runSqueezedGKR(IO&io,const layeredCircuit&graph,const CircuitSqueezeP
  }
  if(batch){
   for(const auto&group:plan.matrix_groups){
-   batchMatrices(io,graph,plan,group,carry,p,rng,pending);
+   batchMatrices(io,graph,plan,group,carry,p,rng,pending,scratch);
    for(auto id:group.nodes)checkedSqueezedLayer(io,graph,plan.at(id));
    ++pending.layers;
   }
  }
+ std::size_t canonicalBytes=graph.circuit.capacity()*sizeof(layer);
+ for(const auto&l:graph.circuit)
+  canonicalBytes+=l.uni_gates.capacity()*sizeof(uniGate)+l.bin_gates.capacity()*sizeof(binGate)+
+   (l.ori_id_u.capacity()+l.ori_id_v.capacity())*sizeof(u32)+
+   (l.uni_interval.capacity()+l.bin_interval.capacity())*sizeof(std::pair<int,int>);
+ std::size_t planBytes=sizeof(plan)+plan.layers.capacity()*sizeof(SqueezedLayer)+
+   plan.matrix_groups.capacity()*sizeof(SqueezedMatrices);
+ for(const auto&entry:plan.layers)planBytes+=entry.members.capacity()*sizeof(SqueezedMember);
+ for(const auto&group:plan.matrix_groups)planBytes+=(group.nodes.capacity()+group.canonical.capacity())*sizeof(u32);
+ std::cerr<<"GKR_SCRATCH_PROFILE {\"materialized_unary_gate_bytes\":"<<scratch.unaryBytes
+          <<",\"materialized_binary_gate_bytes\":"<<scratch.binaryBytes
+          <<",\"master_index_copy_bytes\":"<<scratch.masterIndexBytes
+          <<",\"packed_parent_value_bytes\":"<<scratch.parentBytes
+          <<",\"packed_parent_elements\":"<<scratch.parentElements
+          <<",\"packed_parent_copies\":"<<scratch.parentCalls
+          <<",\"packed_parent_padding_bytes\":0"
+          <<",\"packed_parent_seconds\":"<<scratch.parentSeconds
+          <<",\"rebase_or_view_seconds\":"<<scratch.rebaseSeconds
+          <<",\"beta_weight_bytes\":"<<scratch.betaBytes
+          <<",\"matrix_factor_bytes\":"<<scratch.matrixBytes
+          <<",\"sumcheck_workspace_bytes\":"<<scratch.workspacePeak
+          <<",\"virtual_descriptor_bytes\":"<<scratch.virtualBytes
+          <<",\"tracked_temporary_allocation_count\":"<<scratch.allocationCount
+          <<",\"tracked_cumulative_allocation_bytes\":"<<scratch.allocatedBytes
+          <<",\"peak_live_scratch_bytes\":"<<scratch.peak
+          <<",\"canonical_graph_bytes\":"<<canonicalBytes
+          <<",\"squeeze_plan_bytes\":"<<planBytes
+          <<",\"sealed_native_master_bytes\":"<<(io.prover()?p->val[0].capacity()*sizeof(Fr):0)
+          <<"}\n";
  const auto ordinaryTerminals=std::count_if(pending.terminals.begin(),pending.terminals.end(),
      [](const auto&terminal){return !terminal.canonical_members.empty();});
  std::cerr<<"GKR_SQUEEZE_USAGE {\"nodes\":"<<pending.layers<<",\"matrix_calls\":"<<pending.matrices
