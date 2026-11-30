@@ -171,6 +171,50 @@ void groupedMatrixCacheDifferential(){
   need(cached.stats.decode_reuses==std::size_t(challenge==Fr(19)),"decoded weight reused across fixture challenges");
  }
 }
+void matrixResearchSelection(){
+ using detail::MatrixContractionOptions;
+ using detail::MatrixContractionMode;
+ MatrixContractionOptions options;
+ options.mode=MatrixContractionMode::automatic;
+ options.research_lut=true;
+ const auto recognized=options.forFactor(4096,1024,{2304,768},true);
+ need(recognized.mode==MatrixContractionMode::grouped_lut && recognized.inner_bits==6 &&
+      recognized.tile==64 && recognized.decode_buffer,"matrix research buffered LUT selection");
+ need(options.forFactor(4096,1024,{2304,768},false).mode!=MatrixContractionMode::grouped_lut,
+      "matrix LUT auto requires a trusted checkpoint source");
+ options.mode=MatrixContractionMode::direct;
+ need(options.forFactor(4096,1024,{2304,768},true).mode==MatrixContractionMode::direct,
+      "matrix research forced direct override");
+ const std::vector<Fr> good{Fr(1),Fr(2),Fr(0),Fr(0)};
+ const std::vector<std::uint32_t> layout{0,1,2,3},remapped{3,1,2,0};
+ const auto seal=std::make_shared<const int>(0);
+ detail::MatrixArithmetic::DecodeBuffer cache(seal);
+ options.mode=MatrixContractionMode::grouped_lut;
+ options.decode_buffer=true;
+ const std::vector<Fr> point{Fr(2)};
+ const auto contract=[&](const auto& witness,const auto& indices,auto& buffer){
+  detail::MatrixArithmetic out;
+  out.materializeFromPoints(2,witness,indices,point,indices,point,{},{1,2},options,&buffer);
+  return out;
+ };
+ const auto first=contract(good,layout,cache);
+ const auto repeat=contract(good,layout,cache);
+ need(first.stats.padding_reuses==0 && repeat.stats.padding_reuses==1 &&
+      repeat.stats.decode_reuses==1 && repeat.values==first.values,"padding cache reuse within sealed pair");
+ const auto rejects=[&](const auto& witness,const auto& indices,auto& buffer){
+  try{contract(witness,indices,buffer);}
+  catch(const std::exception& exp){
+   need(std::string_view(exp.what())=="matrix public padding is nonzero","wrong padding rejection");
+   return;
+  }
+  need(false,"nonzero padding accepted");
+ };
+ rejects(good,remapped,cache);
+ auto updated=good;
+ updated[2]=Fr(1);
+ detail::MatrixArithmetic::DecodeBuffer next(std::make_shared<const int>(1));
+ rejects(updated,layout,next);
+}
 void groupedMatrixGuards(){
  const std::vector<Fr> witness{Fr(3),Fr(7),Fr(1),Fr(0)};
  const std::vector<std::uint32_t> indices{0,1,2,3};
@@ -195,7 +239,7 @@ void matrixFconnBenchmark(){
  using detail::MatrixArithmetic;
  auto options=detail::MatrixContractionOptions::fromEnvironment();
  options.fixture_counts=true;
- options.decode_buffer=std::getenv("ZKGPT_R7_MATRIX_BENCH_DECODE_BUFFER")!=nullptr;
+ if(std::getenv("ZKGPT_R7_MATRIX_BENCH_DECODE_BUFFER"))options.decode_buffer=true;
  const auto layers=std::getenv("ZKGPT_R7_MATRIX_BENCH_LAYER");
  const auto reps=std::getenv("ZKGPT_R7_MATRIX_BENCH_REPS");
  const auto repeats=reps?std::stoul(reps):3;
@@ -229,13 +273,30 @@ void matrixFconnBenchmark(){
   for(unsigned i=0;i<column_point.size();++i)column_point[i]=Fr(76543+i*17);
   MatrixArithmetic reference;
   reference.materialize(width,witness,activations,r1::weights(row_point),weights,r1::weights(column_point));
+  const auto support=detail::MatrixSupport{active_rows,active_columns};
+  const auto selected=options.forFactor(rows,width,support,true);
+  auto alternate=column_point;
+  alternate.front()+=Fr(1);
+  MatrixArithmetic alternateReference;
+  alternateReference.materialize(width,witness,activations,r1::weights(row_point),weights,r1::weights(alternate));
   for(unsigned repetition=0;repetition<repeats;++repetition){
    MatrixArithmetic actual;
+   const bool pair=std::getenv("ZKGPT_R7_MATRIX_BENCH_PAIR")!=nullptr;
+   MatrixArithmetic::DecodeBuffer cache(selected.research_lut?std::make_shared<const int>(0):nullptr);
+   auto* cachePtr=pair && selected.share_decode_buffer?&cache:nullptr;
    const auto started=MatrixArithmetic::Clock::now();
-   actual.materializeFromPoints(width,witness,activations,row_point,weights,column_point,
-                                {},{active_rows,active_columns},options);
-   const auto elapsed=MatrixArithmetic::seconds(started);
-   need(actual.values==reference.values,"frozen FCONN geometry differential");
+   actual.materializeFromPoints(width,witness,activations,row_point,weights,column_point,{},support,selected,cachePtr);
+   const bool firstMatches=actual.values==reference.values;
+   if(pair){
+    MatrixArithmetic second;
+    second.materializeFromPoints(width,witness,activations,row_point,weights,alternate,{},support,selected,cachePtr);
+    need(second.values==alternateReference.values,"FCONN benchmark second challenge differential");
+    for(unsigned factor=0;factor<2;++factor)actual.contraction[factor]+=second.contraction[factor];
+    actual.stats.merge(second.stats);
+    actual.source_terms+=second.source_terms;
+   }
+   const double elapsed=pair?actual.contraction[0]+actual.contraction[1]:MatrixArithmetic::seconds(started);
+   need(firstMatches,"frozen FCONN geometry differential");
    std::cout<<std::setprecision(12)<<"MATRIX_FCONN {\"layer\":"<<layer
             <<",\"logical_terms\":"<<actual.source_terms<<",\"workers\":"<<detail::nativeWorkers().count()
             <<",\"factor_workers\":"<<actual.contraction_workers[1]
@@ -256,7 +317,7 @@ int main(int argc,char**argv){try{
   if(mode=="microbench-fconn"){matrixFconnBenchmark();return 0;}
   need(mode=="microbench" || mode=="arithmetic","unknown matrix test command");
   matrixArithmeticTest(mode=="microbench");
-  if(mode=="arithmetic"){groupedMatrixDifferential();groupedMatrixCacheDifferential();groupedMatrixGuards();matrixProtocolDifferential();}
+  if(mode=="arithmetic"){groupedMatrixDifferential();groupedMatrixCacheDifferential();matrixResearchSelection();groupedMatrixGuards();matrixProtocolDifferential();}
   return 0;
  }
  need(argc==6 || argc==7,"prove|verify matrix|native|fconn n proof fault [attack]");

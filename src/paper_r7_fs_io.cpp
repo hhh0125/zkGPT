@@ -1,6 +1,7 @@
 #include "paper_r7_fs_io.hpp"
 #include "paper_r7_hyrax_a3.hpp"
 #include "paper_r7_oneblock_vectors.hpp"
+#include "paper_r7_native_workers.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
 #include <chrono>
@@ -94,7 +95,46 @@ Fr CanonicalTranscript::coin(const std::string&s){auto&v=*impl_;need(!v.labels.c
 Digest CanonicalTranscript::prefix()const{return impl_->state.digest();}Digest CanonicalTranscript::challengeDigest()const{return impl_->audit.digest();}
 std::uint64_t CanonicalTranscript::events()const{return impl_->seq;}std::uint64_t CanonicalTranscript::messages()const{return impl_->msg;}std::uint64_t CanonicalTranscript::coins()const{return impl_->coins;}std::uint64_t CanonicalTranscript::rejections()const{return impl_->rejected;}
 double CanonicalTranscript::seconds()const{return impl_->state.seconds+impl_->audit.seconds+impl_->candidate_seconds;}
-std::string generatorIdentity(const std::vector<G1>&extra,bool compact){Writer w;w.text(compact?"R7-FS-MCL-BN254-original-generators-compact-65536-v3":"R7-FS-MCL-BN254-original-generators-balanced-v2");w.text(crypto::suite);w.text(hyrax_a3::suite);w.text(oneblock::vectorSuite);w.text(oneblock::vectorLayout);w.text(hyrax_a3::trustedR6Suite);w.text(r1::kModulus);auto p=parameters(1);w.point(p.scalar);w.point(p.hiding);auto g=hyrax_a3::generatorView(compact?hyrax_a3::maxDot:4096);w.number(g.size());for(std::size_t i=0;i<g.size();++i)w.point(g.data()[i]);w.number(extra.size());for(auto&x:extra)w.point(x);return hex(r1::hash(w.b));}
+std::string generatorIdentity(const std::vector<G1>&extra,bool compact){
+ const auto* mode=std::getenv("ZKGPT_R7_AUTH_GENERATORS");
+ need(!mode || std::string_view(mode)=="0" || std::string_view(mode)=="1","invalid ZKGPT_R7_AUTH_GENERATORS");
+ auto* workers=compact && mode && std::string_view(mode)=="1"?&oneblock::detail::nativeWorkers():nullptr;
+ Writer w;
+ w.text(compact?"R7-FS-MCL-BN254-original-generators-compact-65536-v3":"R7-FS-MCL-BN254-original-generators-balanced-v2");
+ w.text(crypto::suite);w.text(hyrax_a3::suite);w.text(oneblock::vectorSuite);w.text(oneblock::vectorLayout);
+ w.text(hyrax_a3::trustedR6Suite);w.text(r1::kModulus);
+ const auto p=parameters(1);
+ w.point(p.scalar);w.point(p.hiding);
+ const auto start=Clock::now();
+ const auto g=hyrax_a3::generatorView(compact?hyrax_a3::maxDot:4096,workers);
+ const auto derive_seconds=elapsed(start);
+ const auto encode_start=Clock::now();
+ w.number(g.size());
+ if(workers && workers->count()>1){
+  const auto point_bytes=G1::getSerializedByteSize();
+  need(point_bytes==32,"FS compact generator point size");
+  const auto start=w.b.size();
+  w.b.resize(start+point_bytes*g.size());
+  oneblock::detail::nativeRanges(g.size(),*workers,2048,[&](std::size_t,std::size_t first,std::size_t last){
+   Writer encoded;
+   encoded.b.reserve(point_bytes*(last-first));
+   for(auto i=first;i<last;++i)encoded.point(g.data()[i]);
+   need(encoded.b.size()==point_bytes*(last-first),"FS compact generator encoding size");
+   std::copy(encoded.b.begin(),encoded.b.end(),w.b.begin()+start+point_bytes*first);
+  });
+ }else{
+  for(std::size_t i=0;i<g.size();++i)w.point(g.data()[i]);
+ }
+ w.number(extra.size());for(const auto& x:extra)w.point(x);
+ const auto encode_seconds=elapsed(encode_start);
+ const auto hash_start=Clock::now();
+ auto result=hex(r1::hash(w.b));
+ if(compact && mode)
+  std::cerr<<"AUTH_GENERATORS {\"points\":"<<g.size()<<",\"workers\":"<<(workers?workers->count():1)
+           <<",\"identity_bytes\":"<<w.b.size()<<",\"derive_wall_seconds\":"<<derive_seconds
+           <<",\"encode_wall_seconds\":"<<encode_seconds<<",\"hash_wall_seconds\":"<<elapsed(hash_start)<<"}\n";
+ return result;
+}
 struct FsIO::Impl {
  bool prover,finished=false;int fd=-1,dir=-1;std::string final_name,temp_name,sid;std::unique_ptr<CanonicalTranscript>transcript;Hash file_hash;std::uint64_t total=0,max_payload=0,file_syscalls=0,limit=byteLimit;std::string suite_name=suite;std::array<std::uint8_t,65536>buffer{};std::size_t used=0,cursor=0;double io_seconds=0, frame_seconds=0;struct stat original{};
  explicit Impl(bool p):prover(p){}~Impl(){if(fd>=0)::close(fd);if(dir>=0)::close(dir);}

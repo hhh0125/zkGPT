@@ -195,7 +195,7 @@ std::vector<Fr> verifierWeights(const std::vector<Fr>&challenges,const std::vect
  expandWeights(weights.data(),challenges.data(),inverses.data(),challenges.size());
  return weights;
 }
-GeneratorView generatorView(std::size_t n){
+GeneratorView generatorView(std::size_t n,zkgpt::Workers* workers){
  dimension(n);
  const auto start=Clock::now();
  const std::lock_guard<std::mutex>lock(generatorMutex());
@@ -219,15 +219,32 @@ GeneratorView generatorView(std::size_t n){
  };
  if(!cache){addIdentity(small.scalar);addIdentity(small.hiding);}
  auto existing=points->size();
- for(std::size_t i=existing;i<n;++i){
+ const std::string domain=std::string(crypto::suite)+"/mcl-hashAndMapToG1/MCL_MAP_TO_MODE_ORIGINAL/column/";
+ const auto derive=[&](std::size_t i){
   G1 point;
   if(i==0)point=small.columns[0];
-  else mcl::bn::hashAndMapToG1(point,std::string(crypto::suite)+"/mcl-hashAndMapToG1/MCL_MAP_TO_MODE_ORIGINAL/column/"+std::to_string(i));
+  else mcl::bn::hashAndMapToG1(point,domain+std::to_string(i));
   need(point.isValid() && point.isValidOrder() && !point.isZero(),"A3 derived generator invalid");
-  addIdentity(point);
-  points->push_back(point);
+  return point;
+ };
+ if(workers && workers->count()>1 && n-existing>=4096){
+  points->resize(n);
+  const auto workers_used=workers->count();
+  workers->run(workers_used,[&](std::size_t worker){
+   const auto begin=existing+(n-existing)*worker/workers_used;
+   const auto end=existing+(n-existing)*(worker+1)/workers_used;
+   for(std::size_t i=begin;i<end;++i)(*points)[i]=derive(i);
+  },true);
+  G1::normalizeVec(points->data()+existing,points->data()+existing,n-existing);
+  for(std::size_t i=existing;i<n;++i)addIdentity((*points)[i]);
+ }else{
+  for(std::size_t i=existing;i<n;++i){
+   auto point=derive(i);
+   addIdentity(point);
+   points->push_back(point);
+  }
+  G1::normalizeVec(points->data()+existing,points->data()+existing,n-existing);
  }
- G1::normalizeVec(points->data()+existing,points->data()+existing,n-existing);
  seen.swap(encodings);
  cache=std::move(points);
  stats.derived+=n-existing;

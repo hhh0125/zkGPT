@@ -24,9 +24,9 @@ private:
  GeneratorView(std::shared_ptr<const std::vector<G1>> storage,std::size_t size):storage_(std::move(storage)),size_(size){}
  std::shared_ptr<const std::vector<G1>>storage_;
  std::size_t size_;
- friend GeneratorView generatorView(std::size_t);
+ friend GeneratorView generatorView(std::size_t,zkgpt::Workers*);
 };
-GeneratorView generatorView(std::size_t);
+GeneratorView generatorView(std::size_t,zkgpt::Workers* workers=nullptr);
 std::vector<G1> generators(std::size_t);
 std::vector<Fr> verifierWeights(const std::vector<Fr>&challenges,const std::vector<Fr>&inverses);
 void writeOptimizationStats(std::ostream&);

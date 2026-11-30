@@ -251,8 +251,12 @@ MatrixResult matrix(IO&io,const layer&l,const std::vector<Fr>&parent,const Hidde
  const auto started=detail::MatrixArithmetic::Clock::now();
  const auto width=domain(int(m));
  detail::MatrixArithmetic arithmetic;
- if(io.prover())arithmetic.materializeFromPoints(width,p->val[0],l.ori_id_u,row_point,l.ori_id_v,column_point,
-                         {},{l.fconn_weight_rows,l.fconn_weight_columns});
+ if(io.prover()){
+  const detail::MatrixSupport support{l.fconn_weight_rows,l.fconn_weight_columns};
+  const auto options=detail::MatrixContractionOptions::fromEnvironment().forFactor(
+      l.ori_id_v.size()/width,width,support,support.rows && support.columns);
+  arithmetic.materializeFromPoints(width,p->val[0],l.ori_id_u,row_point,l.ori_id_v,column_point,{},support,options);
+ }
  auto*private_factors=io.prover()?&arithmetic:nullptr;
  auto reduction=native_masked::matrix(io,width,initial,{},rng,role,private_factors);
  if(io.prover())arithmetic.report(role,detail::MatrixArithmetic::seconds(started));
@@ -543,9 +547,12 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
   const auto contractionOptions=detail::MatrixContractionOptions::fromEnvironment();
   const auto materializeLane=[&](const MatrixLane& lane,detail::MatrixArithmetic::DecodeBuffer* cache){
    const auto&l=graph.circuit.at(lane.canonical);
+   const detail::MatrixSupport support{l.fconn_weight_rows,l.fconn_weight_columns};
+   const auto selected=contractionOptions.forFactor(l.ori_id_v.size()/group.inner,group.inner,
+                                                   support,support.rows && support.columns);
    detail::MatrixArithmetic contraction;
    contraction.materializeFromPoints(group.inner,p->val[0],l.ori_id_u,lane.row,l.ori_id_v,lane.column,
-                           {},{l.fconn_weight_rows,l.fconn_weight_columns},contractionOptions,cache);
+                                    {},support,selected,cache);
    for(unsigned operand:{0u,1u})arithmetic.contraction[operand]+=contraction.contraction[operand];
    arithmetic.stats.merge(contraction.stats);
    arithmetic.source_terms+=contraction.source_terms;
@@ -558,7 +565,9 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
     arithmetic.values[1][lane.offset+k]=contraction.values[1][k];
    }
   };
-  if(contractionOptions.mode==detail::MatrixContractionMode::grouped_lut && contractionOptions.share_decode_buffer){
+  const auto mode=contractionOptions.mode;
+  if((mode==detail::MatrixContractionMode::grouped_lut && contractionOptions.share_decode_buffer) ||
+     (mode==detail::MatrixContractionMode::automatic && contractionOptions.research_lut)){
    // Factor slots are disjoint. Visit the two source mappings of a member
    // together for decoding, while leaving transcript and endpoint lane order intact.
    std::vector<const MatrixLane*> computationOrder;
@@ -568,7 +577,8 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
    });
    std::optional<detail::MatrixArithmetic::DecodeBuffer> cache;
    for(std::size_t j=0;j<computationOrder.size();++j){
-    if(j==0 || computationOrder[j-1]->canonical!=computationOrder[j]->canonical)cache.emplace();
+    if(j==0 || computationOrder[j-1]->canonical!=computationOrder[j]->canonical)
+     cache.emplace(contractionOptions.research_lut?io.transcriptOwner():std::shared_ptr<const void>{});
     materializeLane(*computationOrder[j],&*cache);
    }
   }else{

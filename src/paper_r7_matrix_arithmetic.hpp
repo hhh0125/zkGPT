@@ -27,9 +27,35 @@ struct MatrixContractionOptions {
  bool decode_buffer=false;
  bool fixture_counts=false;
  bool share_decode_buffer=false;
+ bool research_lut=false;
+
+ MatrixContractionOptions forFactor(std::size_t rows,std::size_t width,
+                                    MatrixSupport support,bool checkpoint_int32)const{
+  auto selected=*this;
+  if(mode!=MatrixContractionMode::automatic || !research_lut || !checkpoint_int32)return selected;
+  // Frozen FCONN checkpoint geometries qualified in the buffered LUT study.
+  const bool hidden_input=width==1024 && support.columns==768 &&
+      ((rows==4096 && (support.rows==2304 || support.rows==3072)) ||
+       (rows==1024 && support.rows==768));
+  const bool mlp_input=width==4096 && rows==1024 && support.rows==768 && support.columns==3072;
+  if(hidden_input || mlp_input){
+   selected.mode=MatrixContractionMode::grouped_lut;
+   selected.inner_bits=6;
+   selected.tile=64;
+   selected.decode_buffer=true;
+   selected.share_decode_buffer=true;
+  }
+  return selected;
+ }
 
  static MatrixContractionOptions fromEnvironment(){
   MatrixContractionOptions result;
+  if(const char* setting=std::getenv("ZKGPT_R7_MATRIX_RESEARCH")){
+   const std::string_view mode(setting);
+   need(mode=="0" || mode=="1","invalid ZKGPT_R7_MATRIX_RESEARCH");
+   result.research_lut=mode=="1";
+   if(result.research_lut)result.mode=MatrixContractionMode::automatic;
+  }
   if(const char* setting=std::getenv("ZKGPT_R7_MATRIX_CONTRACTION")){
    const std::string_view mode(setting);
    if(mode=="direct")result.mode=MatrixContractionMode::direct;
@@ -63,13 +89,14 @@ struct MatrixContractionStats {
  std::uint64_t skipped=0,multiplications=0,additions=0,table_additions=0;
  std::uint64_t equality_multiplications=0,equality_subtractions=0;
  std::uint64_t lookups=0,fallbacks=0; // Populated only for synthetic test fixtures.
- std::size_t table_bytes=0,decode_bytes=0,temporary_bytes=0,decode_reuses=0;
+ std::size_t table_bytes=0,decode_bytes=0,temporary_bytes=0,decode_reuses=0,padding_reuses=0;
  double equality_seconds=0,padding_seconds=0,allocation_seconds=0;
  double table_seconds=0,decode_seconds=0,kernel_seconds=0;
 
  void merge(const MatrixContractionStats& other){
   skipped+=other.skipped;multiplications+=other.multiplications;additions+=other.additions;
   decode_reuses+=other.decode_reuses;
+  padding_reuses+=other.padding_reuses;
   table_additions+=other.table_additions;lookups+=other.lookups;fallbacks+=other.fallbacks;
   equality_multiplications+=other.equality_multiplications;
   equality_subtractions+=other.equality_subtractions;
@@ -103,7 +130,18 @@ struct MatrixArithmetic {
   MatrixSupport support_;
   std::uint32_t magnitude_=0;
   std::unique_ptr<std::int32_t[]> values_;
+  // The session owner and the two immutable borrows jointly identify a
+  // validation. The cache never leaves the pair of lanes for this member.
+  std::shared_ptr<const void> padding_session_;
+  const std::vector<Fr>* padded_source_=nullptr;
+  const Fr* padded_data_=nullptr;
+  std::size_t padded_size_=0;
+  const std::vector<std::uint32_t>* padding_mapping_=nullptr;
+  const std::uint32_t* padding_coordinates_=nullptr;
+  MatrixSupport padding_support_;
+  std::size_t padding_width_=0,padding_indices_=0;
   public:
+  explicit DecodeBuffer(std::shared_ptr<const void> sealed_session={}):padding_session_(std::move(sealed_session)){}
   std::size_t bytes()const {return values_?support_.rows*support_.columns*sizeof(std::int32_t):0;}
  };
 
@@ -141,6 +179,7 @@ struct MatrixArithmetic {
      <<",\"peak_temporary_bytes\":"<<stats.temporary_bytes
      <<",\"equality_seconds\":"<<stats.equality_seconds
      <<",\"padding_check_seconds\":"<<stats.padding_seconds
+     <<",\"padding_cache_reuses\":"<<stats.padding_reuses
      <<",\"table_allocation_seconds\":"<<stats.allocation_seconds
      <<",\"table_construction_seconds\":"<<stats.table_seconds
      <<",\"decode_buffer_seconds\":"<<stats.decode_seconds
@@ -262,7 +301,15 @@ struct MatrixArithmetic {
   stats.equality_subtractions+=alpha.size()+inner-2;
   stats.equality_seconds+=seconds(equality_start);
   auto& workers=nativeWorkers();
-  if(support.rows!=rows || support.columns!=width){
+  const bool has_padding=support.rows!=rows || support.columns!=width;
+  const bool reuse_padding=has_padding && cache && cache->padding_session_ &&
+      cache->padded_source_==&source && cache->padded_data_==source.data() &&
+      cache->padded_size_==source.size() && cache->padding_mapping_==&indices &&
+      cache->padding_coordinates_==indices.data() && cache->padding_indices_==indices.size() &&
+      cache->padding_width_==width && cache->padding_support_.rows==support.rows &&
+      cache->padding_support_.columns==support.columns;
+  if(reuse_padding)++stats.padding_reuses;
+  else if(has_padding){
    const auto padding_start=Clock::now();
    nativeRanges(rows,workers,8,[&](std::size_t,std::size_t first,std::size_t last){
     for(auto row=first;row<last;++row){
@@ -280,6 +327,16 @@ struct MatrixArithmetic {
     }
    });
    stats.padding_seconds+=seconds(padding_start);
+   if(cache && cache->padding_session_){
+    cache->padded_source_=&source;
+    cache->padded_data_=source.data();
+    cache->padded_size_=source.size();
+    cache->padding_mapping_=&indices;
+    cache->padding_coordinates_=indices.data();
+    cache->padding_indices_=indices.size();
+    cache->padding_width_=width;
+    cache->padding_support_=support;
+   }
   }
 
   constexpr std::size_t table_budget=128u<<20;
@@ -450,6 +507,7 @@ struct MatrixArithmetic {
   stats.multiplications+=indices.size();
   stats.additions+=indices.size();
   stats.kernel_seconds+=seconds(started);
+  stats.temporary_bytes=std::max(stats.temporary_bytes,weights.capacity()*sizeof(Fr)+sizeof(counts));
   contraction_workers[factor]=used;
   contraction[factor]=seconds(started);
  }

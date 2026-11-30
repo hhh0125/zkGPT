@@ -271,6 +271,20 @@ void differential(){
  std::cout<<"PASS bounded span commitment, immutable Witness, parallel opening fold, exact A3 basis and weights\n";
 }
 
+void generatorIdentityBenchmark(){
+ using Clock=std::chrono::steady_clock;
+ const auto started=Clock::now();
+ const auto identity=fs::generatorIdentity({},true);
+ const auto seconds=std::chrono::duration<double>(Clock::now()-started).count();
+ const auto prefix=hyrax_a3::generatorView(4096);
+ need(prefix.size()==4096 && prefix.data()[0]==parameters(1).columns[0],"compact identity prefix");
+ const auto extra=parameters(1);
+ need(fs::generatorIdentity({extra.scalar,extra.hiding},false)!=
+      fs::generatorIdentity({extra.hiding,extra.scalar},false),"generator identity binds extra basis order");
+ need(identity!=fs::generatorIdentity({},false),"generator identity binds domain and length");
+ std::cout<<"GENERATOR_BENCH "<<identity<<' '<<seconds<<'\n';
+}
+
 void msm(){
  auto p=sh::makeCategoryPlan({3,0,(1u<<19)+1,0,0},std::string(64,'a'));need(p.columns==2048,"test crosses old 1024 MSM boundary");
  auto source=[](std::size_t j){if(j>=2048 && j<4096)return Fr(0);Fr v;v.setHashOf(&j,sizeof(j));return v;};
@@ -296,4 +310,4 @@ int main(int argc,char**argv){try{r1::init();std::string mode=argc>1?argv[1]:"al
  need(argc==3,"prove|verify PROOF");fs::Binding binding{"OneblockSingleHyrax","single-root-generated-layout",fs::generatorIdentity(),Bytes{1,2,3}};
  std::unique_ptr<fs::FsIO>io;if(mode=="prove")io=std::make_unique<fs::FsProverIO>(argv[2],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[2],binding);
  protocol(*io);io->finish();std::cout<<io->metadataJson()<<'\n';return 0;
- }if(mode=="bench-wide" || mode=="bench-opening" || mode=="bench-a3" || mode=="bench-sparse"){benchmarkWide(argc>2?unsigned(std::stoul(argv[2])):4,mode);return 0;}if(mode=="bench"){benchmark(argc>2?unsigned(std::stoul(argv[2])):4);return 0;}if(mode=="all" || mode=="layout"){layout(8);layout(1u<<24);layout((1u<<24)+3);bounds();borrowed();}if(mode=="all" || mode=="msm"){msm();differential();}return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+ }if(mode=="bench-wide" || mode=="bench-opening" || mode=="bench-a3" || mode=="bench-sparse"){benchmarkWide(argc>2?unsigned(std::stoul(argv[2])):4,mode);return 0;}if(mode=="bench-generator-identity"){generatorIdentityBenchmark();return 0;}if(mode=="bench"){benchmark(argc>2?unsigned(std::stoul(argv[2])):4);return 0;}if(mode=="all" || mode=="layout"){layout(8);layout(1u<<24);layout((1u<<24)+3);bounds();borrowed();}if(mode=="all" || mode=="msm"){msm();differential();}return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
