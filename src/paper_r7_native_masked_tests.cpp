@@ -6,12 +6,16 @@
 #include "paper_r1_wire.hpp"
 #include "paper_r7_native_masked.hpp"
 #include "paper_r7_matrix_arithmetic.hpp"
+#include "paper_r7_matrix_test_fixture.hpp"
 #include "paper_r7_hyrax_a3.hpp"
 #include "paper_r7_stage2_opening.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include <iostream>
 #include <iomanip>
+#include <fstream>
+#include <numeric>
+#include "utils.hpp"
 using namespace zkgpt::r7;using namespace oneblock;
 struct Observe:IO{
  IO&base;std::string attack;bool hit=false;std::size_t rounds=0,legacy=0;std::chrono::steady_clock::time_point sigma_start;std::string sigma_role;bool sigma_pending=false;std::map<std::string,double>recurrence;
@@ -37,35 +41,34 @@ struct Observe:IO{
   return mutate?b:out;
  }
 };
-// A deterministic stream is limited to this fixed fixture. Production uses OS entropy.
-class MatrixFixtureRandom final:public Random {
- std::uint64_t state_=0xbeaed02fc309baed;
- public:void fill(std::uint8_t*data,std::size_t length)override{
-  for(std::size_t i=0;i<length;++i){state_^=state_<<13;state_^=state_>>7;state_^=state_<<17;data[i]=std::uint8_t(state_);}
- }
-};
-struct MatrixTraceIO final:IO {
- std::vector<std::pair<std::string,Bytes>>messages;
- bool prover()const override{return true;}
- std::string session()const override{return std::string(64,'a');}
- Digest prefix()const override{return {};}
- Bytes message(const std::string&role,const Bytes&content={})override{messages.emplace_back(role,content);return content;}
- Fr coin(const std::string&role)override{messages.emplace_back(role,Bytes{});return Fr(3);}
-};
 void matrixProtocolDifferential(){
  constexpr std::size_t n=16;
-  const Value left=[](std::size_t j){return Fr(j+1);},right=[](std::size_t j){return Fr(j*j+2);};
-  MatrixTraceIO before,after;
-  MatrixFixtureRandom first,second;
+ const Value left=[](std::size_t j){return Fr(j+1);},right=[](std::size_t j){return Fr(j*j+2);};
+ Fr sum=0;
+ std::vector<Fr> witness(2*n);
+ std::vector<std::uint32_t> indices_left(n),indices_right(n);
+ for(std::size_t j=0;j<n;++j){
+  sum+=left(j)*right(j);
+  witness[j]=left(j);witness[n+j]=right(j);
+  indices_left[j]=j;indices_right[j]=n+j;
+ }
+ tests::MatrixFixtureIO before;
+ tests::MatrixFixtureRandom first;
+ const auto lhs=exchangeHidden(before,"fixture/initial",sum,&first);
+ const auto expected=native_masked::matrix(before,n,lhs,{left,right},&first,"fixture/matrix");
+ for(auto mode:{detail::MatrixContractionMode::direct,detail::MatrixContractionMode::grouped,
+                detail::MatrixContractionMode::grouped_sparse,detail::MatrixContractionMode::grouped_lut,
+                detail::MatrixContractionMode::automatic}){
+  tests::MatrixFixtureIO after;
+  tests::MatrixFixtureRandom second;
   detail::MatrixArithmetic candidate;
-  Fr sum=0;
-  for(std::size_t j=0;j<n;++j){
-   sum+=left(j)*right(j);candidate.values[0].push_back(left(j));candidate.values[1].push_back(right(j));
-  }
-  auto lhs=exchangeHidden(before,"fixture/initial",sum,&first),rhs=exchangeHidden(after,"fixture/initial",sum,&second);
-  const auto a=native_masked::matrix(before,n,lhs,{left,right},&first,"fixture/matrix");
-  const auto b=native_masked::matrix(after,n,rhs,{},&second,"fixture/matrix",&candidate);
-  need(a.point==b.point && a.endpoints[0].value==b.endpoints[0].value && a.endpoints[1].value==b.endpoints[1].value && before.messages==after.messages,"fixed-random matrix transcript and endpoints differ");
+  candidate.materializeFromPoints(n,witness,indices_left,{},indices_right,{},{},{},{mode});
+  const auto rhs=exchangeHidden(after,"fixture/initial",sum,&second);
+  const auto actual=native_masked::matrix(after,n,rhs,{},&second,"fixture/matrix",&candidate);
+  need(expected.point==actual.point && expected.endpoints[0].value==actual.endpoints[0].value &&
+       expected.endpoints[1].value==actual.endpoints[1].value && before.prefix()==after.prefix() &&
+       before.challenges()==after.challenges(),"fixed-random matrix transcript and endpoints differ");
+ }
 }
 void matrixArithmeticTest(bool bench){
  const std::size_t n=std::size_t(1)<<(bench?14:16);
@@ -105,8 +108,157 @@ void matrixArithmeticTest(bool bench){
  }
  std::cout<<"MATRIX_ARITHMETIC PASS "<<rows<<' '<<n<<' '<<reference<<' '<<candidate<<'\n';
 }
+void groupedMatrixDifferential(){
+ using detail::MatrixArithmetic;
+ using detail::MatrixContractionMode;
+ using detail::MatrixContractionOptions;
+ using detail::MatrixSupport;
+ constexpr std::size_t width=16;
+ tests::MatrixFixtureRandom random;
+ for(unsigned dimensions:{0u,1u,3u,4u,6u}){
+  const auto rows=std::size_t{1}<<dimensions;
+  const MatrixSupport support{rows>1?rows-1:rows,width-3};
+  std::vector<Fr> point(dimensions);
+  for(unsigned i=0;i<dimensions;++i)point[i]=Fr(i%3==2?7061:i%3);
+  std::vector<Fr> dense(rows*width,Fr(0)),gathered(rows*width,Fr(0));
+  std::vector<std::uint32_t> forward(rows*width),reverse(rows*width);
+  for(std::size_t i=0;i<dense.size();++i){
+   forward[i]=i;reverse[i]=dense.size()-1-i;
+   if(i/width<support.rows && i%width<support.columns){
+    const auto j=i%7;
+    dense[i]=j==0?Fr(0):j==1?Fr(-256):j==2?Fr(256):
+      j==3?Fr(257):j==4?Fr(-257):j==5?Fr(-1):random.scalar();
+   }
+   gathered[reverse[i]]=dense[i];
+  }
+  MatrixArithmetic reference;
+  reference.materialize(width,dense,forward,r1::weights(point),forward,r1::weights(point));
+  for(unsigned inner=0;inner<=std::min(6u,dimensions);++inner){
+   for(auto mode:{MatrixContractionMode::direct,MatrixContractionMode::grouped,
+                 MatrixContractionMode::grouped_sparse,MatrixContractionMode::grouped_lut,
+                 MatrixContractionMode::automatic}){
+    MatrixContractionOptions options{mode,inner,64,256};
+    MatrixArithmetic candidate;
+    candidate.materializeFromPoints(width,gathered,reverse,point,reverse,point,support,support,options);
+    need(candidate.values==reference.values,"grouped matrix factor differential");
+    auto folded=reference;
+    for(unsigned round=0;round<4;++round){
+     need(candidate.polynomial()==folded.polynomial(),"grouped matrix polynomial differential");
+     const Fr challenge(round==3?611:round%2);
+     candidate.fold(challenge);folded.fold(challenge);
+     need(candidate.values==folded.values,"grouped matrix fold and endpoint differential");
+    }
+   }
+  }
+ }
+}
+void groupedMatrixCacheDifferential(){
+ using detail::MatrixArithmetic;
+ using detail::MatrixContractionMode;
+ const std::vector<Fr> witness{
+   Fr(-256),Fr(256),Fr(0),Fr(-257),Fr(257),Fr(1)/Fr(17),Fr(-1),Fr(1)
+ };
+ const std::vector<std::uint32_t> positions{7,6,5,4,3,2,1,0};
+ detail::MatrixContractionOptions options{MatrixContractionMode::grouped_lut,1,2,256,true,true};
+ MatrixArithmetic::DecodeBuffer cache;
+ for(const Fr& challenge:{Fr(625),Fr(19)}){
+  const std::vector<Fr> point{challenge};
+  MatrixArithmetic direct,cached;
+  direct.materialize(4,witness,positions,r1::weights(point),positions,r1::weights(point));
+  cached.materializeFromPoints(4,witness,positions,point,positions,point,{},{},options,&cache);
+  need(cached.values==direct.values,"mixed cached signed LUT and general field fallback differ");
+  need(cached.stats.lookups==10 && cached.stats.fallbacks==6,"signed LUT/fallback operation counts");
+  need(cached.stats.decode_reuses==std::size_t(challenge==Fr(19)),"decoded weight reused across fixture challenges");
+ }
+}
+void groupedMatrixGuards(){
+ const std::vector<Fr> witness{Fr(3),Fr(7),Fr(1),Fr(0)};
+ const std::vector<std::uint32_t> indices{0,1,2,3};
+ const std::vector<Fr> point{Fr(5)};
+ const auto rejected=[](const auto& operation){
+  try{operation();}catch(const std::exception&){return;}
+  need(false,"invalid grouped matrix input accepted");
+ };
+ detail::MatrixArithmetic matrix;
+ auto options=detail::MatrixContractionOptions{detail::MatrixContractionMode::grouped_lut};
+ rejected([&]{matrix.materializeFromPoints(2,witness,indices,point,indices,point,{1,2},{},options);});
+ rejected([&]{matrix.materializeFromPoints(3,witness,indices,point,indices,point,{},{},options);});
+ auto invalid=indices;
+ invalid.back()=100;
+ rejected([&]{matrix.materializeFromPoints(2,witness,invalid,point,indices,point,{},{},options);});
+ rejected([&]{matrix.materializeFromPoints(2,witness,invalid,point,indices,point,{1,2},{},options);});
+ options.magnitude=0;
+ rejected([&]{matrix.materializeFromPoints(2,witness,indices,point,indices,point,{},{},options);});
+}
+
+void matrixFconnBenchmark(){
+ using detail::MatrixArithmetic;
+ auto options=detail::MatrixContractionOptions::fromEnvironment();
+ options.fixture_counts=true;
+ options.decode_buffer=std::getenv("ZKGPT_R7_MATRIX_BENCH_DECODE_BUFFER")!=nullptr;
+ const auto layers=std::getenv("ZKGPT_R7_MATRIX_BENCH_LAYER");
+ const auto reps=std::getenv("ZKGPT_R7_MATRIX_BENCH_REPS");
+ const auto repeats=reps?std::stoul(reps):3;
+ for(unsigned layer=0;layer<4;++layer){
+  if(layers && layer!=std::stoul(layers))continue;
+  std::ifstream input("data/gpt2_int/fc_"+std::to_string(layer)+".bin",std::ios::binary);
+  std::array<unsigned char,8> header{};
+  need(bool(input.read(reinterpret_cast<char*>(header.data()),header.size())),"FC benchmark checkpoint header");
+  const auto dimension=[&](unsigned offset){
+   std::size_t value=0;
+   for(unsigned j=0;j<4;++j)value|=std::size_t(header[offset+j])<<(8*j);
+   need(value && value<=16384,"FC benchmark checkpoint geometry");
+   return value;
+  };
+  const auto active_rows=dimension(0),active_columns=dimension(4);
+  const auto width=std::size_t{1}<<ceilPow2BitLength(active_columns);
+  const auto rows=std::size_t{1}<<ceilPow2BitLength(active_rows);
+  constexpr std::size_t sequence=32;
+  std::vector<Fr> witness((sequence+rows)*width,Fr(0));
+  std::vector<std::uint32_t> activations(sequence*width),weights(rows*width);
+  std::iota(activations.begin(),activations.end(),0);
+  std::iota(weights.begin(),weights.end(),sequence*width);
+  std::uint32_t state=889;
+  for(std::size_t i=0;i<sequence+active_rows;++i)
+   for(std::size_t j=0;j<(i<sequence?width:active_columns);++j){
+    state=1664525u*state+1013904223u;
+    witness[i*width+j]=Fr(int((state>>16)&1023)-512);
+   }
+  std::vector<Fr> row_point(r1::log2exact(sequence)),column_point(r1::log2exact(rows));
+  for(unsigned i=0;i<row_point.size();++i)row_point[i]=Fr(1231+i*7);
+  for(unsigned i=0;i<column_point.size();++i)column_point[i]=Fr(76543+i*17);
+  MatrixArithmetic reference;
+  reference.materialize(width,witness,activations,r1::weights(row_point),weights,r1::weights(column_point));
+  for(unsigned repetition=0;repetition<repeats;++repetition){
+   MatrixArithmetic actual;
+   const auto started=MatrixArithmetic::Clock::now();
+   actual.materializeFromPoints(width,witness,activations,row_point,weights,column_point,
+                                {},{active_rows,active_columns},options);
+   const auto elapsed=MatrixArithmetic::seconds(started);
+   need(actual.values==reference.values,"frozen FCONN geometry differential");
+   std::cout<<std::setprecision(12)<<"MATRIX_FCONN {\"layer\":"<<layer
+            <<",\"logical_terms\":"<<actual.source_terms<<",\"workers\":"<<detail::nativeWorkers().count()
+            <<",\"factor_workers\":"<<actual.contraction_workers[1]
+            <<",\"rows\":"<<rows<<",\"columns\":"<<width
+            <<",\"active_rows\":"<<active_rows<<",\"active_columns\":"<<active_columns
+            <<",\"seconds\":"<<elapsed<<",\"factor_a_seconds\":"<<actual.contraction[0]
+            <<",\"factor_b_seconds\":"<<actual.contraction[1]
+            <<",\"fixture_lookups\":"<<actual.stats.lookups<<",\"fixture_fallbacks\":"<<actual.stats.fallbacks;
+   actual.reportContractionStats(std::cout);
+   std::cout<<"}\n";
+  }
+ }
+}
 int main(int argc,char**argv){try{
- if(argc==2){r1::init();const bool bench=std::string(argv[1])=="microbench";matrixArithmeticTest(bench);if(!bench)matrixProtocolDifferential();return 0;}
+ if(argc==2){
+  r1::init();
+  const std::string mode=argv[1];
+  if(mode=="microbench-fconn"){matrixFconnBenchmark();return 0;}
+  need(mode=="microbench" || mode=="arithmetic","unknown matrix test command");
+  matrixArithmeticTest(mode=="microbench");
+  if(mode=="arithmetic"){groupedMatrixDifferential();groupedMatrixCacheDifferential();groupedMatrixGuards();matrixProtocolDifferential();}
+  return 0;
+ }
  need(argc==6 || argc==7,"prove|verify matrix|native|fconn n proof fault [attack]");
  r1::init();std::string action=argv[1],kind=argv[2],path=argv[4],fault=argv[5];auto n=std::stoull(argv[3]);
  need(n && !(n&(n-1)) && n<=(1u<<20),"test domain");

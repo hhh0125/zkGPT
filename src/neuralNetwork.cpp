@@ -674,6 +674,8 @@ void neuralNetwork::create(prover &pr, bool merge, WitnessTimings *timings)
         // 
         auto first=layer_id;
         fullyConnLayer(pr.C.circuit[layer_id], layer_id, fc.weight_start_id,q_offset,0);
+        pr.C.circuit[first].fconn_weight_rows=pr.fc_real_col[i];
+        pr.C.circuit[first].fconn_weight_columns=pr.fc_real_row[i];
         layerMeasure("fully_connected",first);
         first=layer_id;
         int cx=7,ex=-8,cy=3,ey=-8;

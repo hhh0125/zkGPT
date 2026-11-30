@@ -248,11 +248,11 @@ MatrixResult matrix(IO&io,const layer&l,const std::vector<Fr>&parent,const Hidde
  need(l.bit_length_v[0]==int(m+k) && parent.size()>=k+sequence_bits && l.size_u[0]==domain(int(m+sequence_bits)) &&
       l.size_v[0]==domain(int(m+k)) && l.ori_id_u.size()==l.size_u[0] && l.ori_id_v.size()==l.size_v[0],"Oneblock GKR FC source layout");
  std::vector<Fr>row_point(parent.begin()+k,parent.begin()+k+sequence_bits),column_point(parent.begin(),parent.begin()+k);
- auto rows=beta(sequence_bits,row_point,Fr(1)),columns=beta(k,column_point,Fr(1));
  const auto started=detail::MatrixArithmetic::Clock::now();
  const auto width=domain(int(m));
  detail::MatrixArithmetic arithmetic;
- if(io.prover())arithmetic.materialize(width,p->val[0],l.ori_id_u,rows,l.ori_id_v,columns);
+ if(io.prover())arithmetic.materializeFromPoints(width,p->val[0],l.ori_id_u,row_point,l.ori_id_v,column_point,
+                         {},{l.fconn_weight_rows,l.fconn_weight_columns});
  auto*private_factors=io.prover()?&arithmetic:nullptr;
  auto reduction=native_masked::matrix(io,width,initial,{},rng,role,private_factors);
  if(io.prover())arithmetic.report(role,detail::MatrixArithmetic::seconds(started));
@@ -540,11 +540,16 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
   }
   scratch.matrixBytes+=factorsBytes;
   scratch.observe(0,factorsBytes);
-  for(auto&lane:lanes){
+  const auto contractionOptions=detail::MatrixContractionOptions::fromEnvironment();
+  const auto materializeLane=[&](const MatrixLane& lane,detail::MatrixArithmetic::DecodeBuffer* cache){
    const auto&l=graph.circuit.at(lane.canonical);
-   const auto rows=r1::weights(lane.row),columns=r1::weights(lane.column);
    detail::MatrixArithmetic contraction;
-   contraction.materialize(group.inner,p->val[0],l.ori_id_u,rows,l.ori_id_v,columns);
+   contraction.materializeFromPoints(group.inner,p->val[0],l.ori_id_u,lane.row,l.ori_id_v,lane.column,
+                           {},{l.fconn_weight_rows,l.fconn_weight_columns},contractionOptions,cache);
+   for(unsigned operand:{0u,1u})arithmetic.contraction[operand]+=contraction.contraction[operand];
+   arithmetic.stats.merge(contraction.stats);
+   arithmetic.source_terms+=contraction.source_terms;
+   arithmetic.direct_terms+=contraction.direct_terms;
    const auto contractionBytes=scratch.allocate(contraction.values[0])+scratch.allocate(contraction.values[1]);
    scratch.matrixBytes+=contractionBytes;
    scratch.observe(0,factorsBytes+contractionBytes);
@@ -552,6 +557,22 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
     arithmetic.values[0][lane.offset+k]=lane.weight*contraction.values[0][k];
     arithmetic.values[1][lane.offset+k]=contraction.values[1][k];
    }
+  };
+  if(contractionOptions.mode==detail::MatrixContractionMode::grouped_lut && contractionOptions.share_decode_buffer){
+   // Factor slots are disjoint. Visit the two source mappings of a member
+   // together for decoding, while leaving transcript and endpoint lane order intact.
+   std::vector<const MatrixLane*> computationOrder;
+   for(const auto& lane:lanes)computationOrder.push_back(&lane);
+   std::stable_sort(computationOrder.begin(),computationOrder.end(),[](const auto* a,const auto* b){
+    return a->canonical<b->canonical;
+   });
+   std::optional<detail::MatrixArithmetic::DecodeBuffer> cache;
+   for(std::size_t j=0;j<computationOrder.size();++j){
+    if(j==0 || computationOrder[j-1]->canonical!=computationOrder[j]->canonical)cache.emplace();
+    materializeLane(*computationOrder[j],&*cache);
+   }
+  }else{
+   for(const auto& lane:lanes)materializeLane(lane,nullptr);
   }
  }
  const auto factorSeconds=std::chrono::duration<double>(Clock::now()-start).count();
@@ -581,7 +602,13 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
           <<",\"known_prover_factor_bytes\":"<<(io.prover()?(2*width+2*group.inner)*sizeof(Fr):0)
           <<",\"direct_endpoints\":2,\"weighted_terms\":"<<2*lanes.size()
           <<",\"endpoint_seconds\":"<<std::chrono::duration<double>(Clock::now()-start).count()-factorSeconds-sumcheckSeconds
-          <<"}\n";
+          <<",\"lane_factor_materialization_seconds\":"<<arithmetic.contraction[0]+arithmetic.contraction[1]
+          <<",\"logical_source_terms\":"<<arithmetic.source_terms
+          <<",\"factor_builds\":"<<(io.prover()?2*lanes.size():0)
+          <<",\"polynomial_seconds\":"<<arithmetic.polynomial_seconds
+          <<",\"fold_seconds\":"<<arithmetic.fold_seconds+arithmetic.first_fold_seconds;
+ if(io.prover())arithmetic.reportContractionStats(std::cerr);
+ std::cerr<<"}\n";
 }
 
 void checkedSqueezedLayer(IO&io,const layeredCircuit&graph,const SqueezedLayer&node){

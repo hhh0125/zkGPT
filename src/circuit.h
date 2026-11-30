@@ -91,6 +91,8 @@ public:
 	std::vector<binGate> bin_gates;
 
 	vector<u32> ori_id_u, ori_id_v;
+    // Optional public rectangle of stored FCONN weights before power-of-two padding.
+    u32 fconn_weight_rows{}, fconn_weight_columns{};
     i8 fft_bit_length;
 
     // iFFT or avg pooling.

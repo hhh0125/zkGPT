@@ -3,6 +3,7 @@
 #include "paper_r2_r6_model.hpp"
 #include "paper_r7_oneblock_gkr.hpp"
 #include "paper_r7_fs_io.hpp"
+#include "paper_r7_matrix_test_fixture.hpp"
 #include "paper_r7_hyrax_a3.hpp"
 #include "paper_r7_stage2_opening.hpp"
 #include <prover.hpp>
@@ -339,18 +340,35 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
     using namespace zkgpt::r7;
     using namespace crypto;
     const bool isP = mode != "verify";
+    const bool deterministic = mode == "deterministic";
     const bool matrices = squeeze == SqueezeMode::full || squeeze == SqueezeMode::matrix;
     const auto* countSetting = std::getenv("ZKGPT_TEST_MATRIX_COUNT");
     const auto count = static_cast<u32>(countSetting ? std::stoul(countSetting) : 3);
     if (count < 1 || count > 12) throw std::runtime_error("fixture matrix count");
     auto graph = matrices ? matrixFixture(count) : ordinaryFixture();
+    if (matrices)
+        for (u32 id = 1; id < graph.size; id += 2) {
+            graph.circuit[id].fconn_weight_rows = 2;
+            graph.circuit[id].fconn_weight_columns = 1;
+        }
     auto plan = buildSqueezePlan(graph, 1, squeeze);
+    if (mode == "bad-lane") {
+        auto& ids = plan.matrix_groups.at(0).canonical;
+        need(ids.size() >= 2, "bad-lane fixture needs two members");
+        std::swap(ids[0], ids[1]);
+    }
     fs::Binding binding{"Unit", "squeezed-fixture-" + std::to_string(static_cast<unsigned>(squeeze)), fs::generatorIdentity(), Bytes{1,2,3}};
-    std::unique_ptr<fs::FsIO> wire;
-    if (isP) wire = std::make_unique<fs::FsProverIO>(path, binding);
-    else wire = std::make_unique<fs::FsVerifierIO>(path, binding);
+    std::unique_ptr<fs::FsIO> fs_wire;
+    if (!deterministic) {
+        if (isP) fs_wire = std::make_unique<fs::FsProverIO>(path, binding);
+        else fs_wire = std::make_unique<fs::FsVerifierIO>(path, binding);
+    }
+    std::unique_ptr<tests::MatrixFixtureIO> fixture_wire;
+    if (deterministic) fixture_wire = std::make_unique<tests::MatrixFixtureIO>();
+    IO* wire = deterministic ? static_cast<IO*>(fixture_wire.get()) : fs_wire.get();
     OSRandom entropy;
-    auto* rng = isP ? &entropy : nullptr;
+    tests::MatrixFixtureRandom fixture_entropy;
+    Random* rng = deterministic ? static_cast<Random*>(&fixture_entropy) : isP ? &entropy : nullptr;
     ::prover witness;
     Fr blind = 0;
     Writer promise;
@@ -367,7 +385,7 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
                 const u32 id = 2 * i + 1;
                 const u32 offset = 8 * i;
                 auto& table = witness.val[0];
-                for (u32 k = 0; k < 6; ++k) table[offset+k] = Fr(i + 2*k + 1);
+                for (u32 k : {0u,1u,2u,4u}) table[offset+k] = Fr(int(i) - 2*int(k) + 1);
                 for (u32 slot : {0,1}) {
                     auto& value = witness.val[id][slot];
                     for (u32 k = 0; k < 2; ++k)
@@ -376,6 +394,7 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
                     table[offset+6+slot] = value*value;
                 }
             }
+            if (mode == "bad-padding") witness.val[0][8*(count-1)+3] = Fr(1);
             if (mode == "bad-input") witness.val[0][8*(count-1)] += Fr(1);
             if (mode == "bad-weight") witness.val[0][8*(count-1)+2] += Fr(1);
         }
@@ -445,8 +464,12 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
             openFunctional(endpoint.relation_id, endpoint.value, functional);
         }
     }
-    wire->finish();
-    std::cout << wire->metadataJson() << '\n';
+    if (deterministic)
+        std::cout << crypto::hex(fixture_wire->prefix()) << ' ' << crypto::hex(fixture_wire->challenges()) << '\n';
+    else {
+        fs_wire->finish();
+        std::cout << fs_wire->metadataJson() << '\n';
+    }
 }
 
 }
