@@ -341,6 +341,10 @@ std::string squeezedTerminalId(u32 node, unsigned port) {
     return "gkr/squeeze/layer/" + std::to_string(node) + "/terminal/" + std::to_string(port);
 }
 
+std::string matrixEndpointId(u32 group, unsigned operand) {
+    return "gkr/squeeze/matrix-group/" + std::to_string(group) + "/endpoint/" + std::to_string(operand);
+}
+
 void writeSqueezePlan(std::ostream& out, const CircuitSqueezePlan& plan) {
     out << "{\"plan_sha256\":\"" << crypto::hex(plan.digest) << "\",\"canonical_fingerprint\":\""
         << crypto::hex(plan.canonical_digest) << "\",\"mode\":" << static_cast<unsigned>(plan.mode)

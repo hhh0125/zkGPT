@@ -54,5 +54,6 @@ CircuitSqueezePlan buildSqueezePlan(const layeredCircuit&, std::size_t sequenceL
 u32 squeezedOutput(const layer&, const SqueezedMember&, u32 canonicalSlot);
 layer rebaseOrdinaryLayer(const layeredCircuit&, const CircuitSqueezePlan&, const SqueezedLayer&);
 std::string squeezedTerminalId(u32 node, unsigned port);
+std::string matrixEndpointId(u32 group, unsigned operand);
 void writeSqueezePlan(std::ostream&, const CircuitSqueezePlan&);
 }

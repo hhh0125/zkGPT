@@ -542,19 +542,44 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
  need(names_.count("public/X-committed-consistency")==1 && !claims_.empty() && claims_.size()<=8192,"category mandatory X claim");
  auto tile_started=std::chrono::steady_clock::now();auto plan=categoryTiles(layout_);
  std::cerr<<"CATEGORY_TILE_DETAIL {\"tile_enumeration_count\":1,\"tiles\":"<<plan.size()<<",\"tile_mapping_time\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-tile_started).count()<<"}\n";std::vector<ui::Segment>segments;for(const auto&t:plan)segments.push_back(t.segment);
- Writer declaration;declaration.text(single::suite);declaration.text(identity_);declaration.number(claims_.size());for(const auto&c:claims_){declaration.text(c.id);declaration.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));}
+ Writer declaration;declaration.text(single::suite);declaration.text(identity_);declaration.number(category_declarations_.size());
+ for(const auto&c:category_declarations_){declaration.text(c.id);declaration.raw(Bytes(c.digest.begin(),c.digest.end()));}
  // Tiles are derived local computation views; no tile commitment or independent
  // claim is ever sent. Their descriptor is bound as an execution consistency aid.
  declaration.number(segments.size());for(auto s:segments){declaration.number(s.offset,8);declaration.number(s.padded,8);}bindPublic(io_,"CategoryInput/all-claims-fixed",declaration.b);
  need(category_auth_ && category_auth_->claims.size()==claims_.size(),"category missing prepared session");auto&auth=*category_auth_;std::vector<Fr>biases;
  for(std::size_t i=0;i<claims_.size();++i)biases.push_back(prepareClaim(claims_[i],auth,i));
- std::vector<Fr>rho;std::vector<Hidden>values;Fr bias=0;
- for(std::size_t i=0;i<claims_.size();++i){rho.push_back(io_.coin("CategoryInput/rho/"+std::to_string(i)));need(!rho.back().isZero(),"category zero aggregation");values.push_back(claims_[i].value);bias+=rho.back()*biases[i];}
+ std::vector<Fr>rho(claims_.size()), declarationRho;
+ std::vector<Hidden>values;
+ declarationRho.reserve(category_declarations_.size());
+ values.reserve(category_declarations_.size());
+ Fr bias=0;
+ std::size_t covered=0, weightedClaims=0, weightedTerms=0;
+ for(std::size_t i=0;i<category_declarations_.size();++i){
+  const auto&d=category_declarations_[i];
+  need(d.begin==covered && d.end>d.begin && d.end<=claims_.size(),"category weighted term coverage");
+  const bool weighted=!d.coefficients.empty();
+  need(d.end-d.begin==(weighted?d.coefficients.size():1),"category weighted coefficient count");
+  const auto challenge=io_.coin("CategoryInput/rho/"+std::to_string(i));
+  need(!challenge.isZero(),"category zero aggregation");
+  declarationRho.push_back(challenge);
+  values.push_back(d.endpoint);
+  if(weighted){++weightedClaims;weightedTerms+=d.coefficients.size();}
+  for(auto j=d.begin;j<d.end;++j){
+   rho[j]=weighted?challenge*d.coefficients[j-d.begin]:challenge;
+   bias+=rho[j]*biases[j];
+  }
+  covered=d.end;
+ }
+ need(covered==claims_.size(),"category missing weighted claim term");
+ std::cerr<<"CATEGORY_WEIGHTED_CLAIMS {\"claims\":"<<category_declarations_.size()
+          <<",\"weighted_claims\":"<<weightedClaims<<",\"weighted_terms\":"<<weightedTerms
+          <<",\"mapping_terms\":"<<covered<<"}\n";
  const auto u_options=io_.prover()?ui::UOptions::environment():ui::UOptions{};
  std::unique_ptr<ui::detail::Workers>workers;
  if(io_.prover() && (u_options.optimization&(ui::U2|ui::K2|ui::F1)))
   workers=std::make_unique<ui::detail::Workers>(u_options.threads);
- auto initial=combine(session_,"CategoryInput/initial",values,rho);initial.value-=bias;initial.handle.point-=scalarCommit(bias,Fr(0));bindPublic(io_,"CategoryInput/initial",encode(initial.handle));
+ auto initial=combine(session_,"CategoryInput/initial",values,declarationRho);initial.value-=bias;initial.handle.point-=scalarCommit(bias,Fr(0));bindPublic(io_,"CategoryInput/initial",encode(initial.handle));
  auto kernel=std::make_unique<CategoryKernelPlan>(*this,plan,rho,auth,u_options.optimization,workers.get());
  auto generate=[&](std::size_t k,Fr*out,std::size_t count){kernel->tile(k,out,count);};
  std::unique_ptr<ui::PublicK>state;if(io_.prover())state=std::make_unique<ui::PublicK>(segments,generate,ui::KBudget::environment(),session_,single_pc_->plan().domain);
@@ -586,7 +611,7 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
  auto endpoint=[&](const std::vector<Fr>&q){auto endpoint_started=std::chrono::steady_clock::now();++auth_metrics_.endpoint_calls;auto compute=[&]()->Fr{if(fast_endpoint){auto out=categoryKernelEndpoint(q,rho,auth);if(out)return *out;}Fr out=0;for(std::size_t k=0;k<plan.size();++k){const auto&t=plan.at(k);std::vector<Fr>v(t.segment.padded);generate(k,v.data(),v.size());auto width=v.size();unsigned j=0;for(;width>1;width/=2,++j)for(std::size_t a=0;a<width/2;++a)v[a]=v[2*a]+q[j]*(v[2*a+1]-v[2*a]);out+=ui::selector(segments[k],q)*v[0];}return out;};auto result=compute();auth_metrics_.endpoint_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-endpoint_started).count();return result;};
  auto reduced=ui::reduce(io_,single_pc_->plan().domain,segments,initial,factors,endpoint,rng_,"UnifiedInput/sumcheck",state.get(),inputs,workers.get());if(state)state->report();state.reset();kernel->report();kernel.reset();
  single::open(io_,*single_pc_,{reduced.point,reduced.endpoints[0].handle},x,io_.prover()?&*single_secret_:nullptr,io_.prover()?&reduced.endpoints[0]:nullptr,rng_,"UnifiedInput/opening/C_U");
- Writer done;done.text(single::suite);done.text("public/X-committed-consistency");done.number(claims_.size());bindPublic(io_,"CategoryInput/all-claims-authenticated",done.b);io_.coin("CategoryInput/all-claims-authenticated/ack");authenticated_=true;
- std::cerr<<"CATEGORY_INPUT {\"claims\":"<<claims_.size()<<",\"category_count\":"<<single_pc_->plan().segments.size()<<",\"computation_tiles\":"<<plan.size()<<",\"storage_chunks\":"<<roots_.size()<<",\"K_tile_peak_bound_bytes\":33554432,\"full_witness_copy_bytes\":0,\"X_claim_authenticated\":true,\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<",\"production_gate\":\"BLOCKED_CRYPTOGRAPHIC_DESIGN\",\"may_enter_stage2\":false}\n";
+ Writer done;done.text(single::suite);done.text("public/X-committed-consistency");done.number(category_declarations_.size());bindPublic(io_,"CategoryInput/all-claims-authenticated",done.b);io_.coin("CategoryInput/all-claims-authenticated/ack");authenticated_=true;
+ std::cerr<<"CATEGORY_INPUT {\"claims\":"<<category_declarations_.size()<<",\"category_count\":"<<single_pc_->plan().segments.size()<<",\"computation_tiles\":"<<plan.size()<<",\"storage_chunks\":"<<roots_.size()<<",\"K_tile_peak_bound_bytes\":33554432,\"full_witness_copy_bytes\":0,\"X_claim_authenticated\":true,\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<",\"production_gate\":\"BLOCKED_CRYPTOGRAPHIC_DESIGN\",\"may_enter_stage2\":false}\n";
 }
 }

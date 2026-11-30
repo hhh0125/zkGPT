@@ -18,11 +18,25 @@ struct GKRTerminal {
  std::vector<u32> canonical_members;
 };
 
+struct GKRWeightedTerm {
+ u32 canonical;
+ unsigned branch;
+ std::vector<Fr> point;
+ Fr coefficient;
+};
+struct GKRMatrixEndpoint {
+ std::string relation_id;
+ unsigned operand;
+ crypto::Hidden value;
+ std::vector<GKRWeightedTerm> terms;
+};
+
 // This result proves only the arithmetic reduction to these exact terminal
 // handles. Every terminal must subsequently be authenticated against the SAME
 // registered Master in the SAME live session. It is never an ACCEPT receipt.
 struct PendingGKR {
  std::vector<GKRTerminal> terminals;
+ std::vector<GKRMatrixEndpoint> matrix_endpoints;
  std::size_t layers=0,matrices=0,carries=0,rounds=0;
  const bool master_authenticated=false;
 };

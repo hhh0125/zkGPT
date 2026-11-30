@@ -825,18 +825,35 @@ VectorOracle Commitments::view(const std::string&id,bool source_mle){
 void Commitments::defer(Claim c){
  need(!layout_.category_mode,"category untrusted raw Claim source: use verifier-owned view or deferBase rule");deferTrusted(std::move(c));
 }
+void Commitments::prepareCategoryTerm(Claim&c,const void*descriptor,const StaticSourceMap*source,
+                                       const std::vector<std::uint32_t>*indices){
+ need(c.map && c.padded && c.padded<=r1::kMaxVector && c.point.size()==r1::log2exact(c.padded),
+      "classified missing or invalid term");
+ if(!category_auth_){
+  category_auth_=std::make_unique<Authentication>(0,layout_.master_actual!=0);
+  category_auth_->session=session_;
+  category_auth_->transcript=io_.transcriptOwner();
+ }
+ auto&auth=*category_auth_;
+ need(auth.claims.size()==claims_.size(),"category prepared registration size");
+ auth.claims.emplace_back();
+ auto original=std::move(c.map);
+ c.map=[this,original=std::move(original)](std::size_t j){return publicLocation(original(j));};
+ prepareCategoryClaim(c,auth,claims_.size(),descriptor,source,indices);
+}
+
 void Commitments::deferTrusted(Claim c,const void*descriptor,const StaticSourceMap*source,const std::vector<std::uint32_t>*indices){
  if(layout_.category_mode){
   need(!category_failed_ && sealed_ && tails_constrained_ && !authenticated_ && io_.session()==session_,"category failed/closed claim lifecycle");
   try{
-   need(c.map && c.padded && c.padded<=r1::kMaxVector && c.point.size()==r1::log2exact(c.padded) && names_.count(c.id)==0,"classified missing/duplicate/invalid claim");
+   need(names_.count(c.id)==0,"classified duplicate claim");
    need(c.value.handle.session==session_,"R7 HiddenScalar session/role identity mismatch");
-   if(!category_auth_){category_auth_=std::make_unique<Authentication>(0,layout_.master_actual!=0);category_auth_->session=session_;category_auth_->transcript=io_.transcriptOwner();}
-   auto&auth=*category_auth_;need(auth.claims.size()==claims_.size(),"category prepared registration size");auth.claims.emplace_back();
-   auto original=std::move(c.map);c.map=[this,original=std::move(original)](std::size_t j){return publicLocation(original(j));};
-   prepareCategoryClaim(c,auth,claims_.size(),descriptor,source,indices);
+   prepareCategoryTerm(c,descriptor,source,indices);
    Writer w;w.text(suite);w.text(identity_);w.text(c.id);w.text(c.map_id);w.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));w.raw(encode(c.value.handle));w.number(c.padded,8);for(auto&x:c.point)w.scalar(x);
-   bindPublic(io_,"Classified/defer/"+std::to_string(claims_.size()),w.b);names_.insert(c.id);claims_.push_back(std::move(c));
+   bindPublic(io_,"Classified/defer/"+std::to_string(category_declarations_.size()),w.b);
+   const auto begin=claims_.size();
+   category_declarations_.push_back({c.id,c.value,c.map_digest,begin,begin+1,{}});
+   names_.insert(c.id);claims_.push_back(std::move(c));
   }catch(...){category_failed_=true;category_auth_.reset();throw;}return;
  }
  if(single_pc_){auto original=std::move(c.map);need(bool(original),"single missing source map");c.map=[this,original=std::move(original)](std::size_t j){return publicLocation(original(j));};
@@ -883,6 +900,55 @@ void Commitments::deferSqueezedNativeTerminal(const std::string&id,const Segment
  deferBaseMapped(id,mapping.actual(),mapping.padded(),
                  [&mapping](std::size_t slot){return mapping.at(slot);},h,q,&mapping);
 }
+void Commitments::deferWeightedNativeTerminal(const std::string&id,const Hidden&endpoint,
+                                               std::vector<WeightedNativeTerm> terms){
+ need(layout_.category_mode && !category_failed_ && sealed_ && tails_constrained_ &&
+      !authenticated_ && io_.session()==session_,"category weighted terminal lifecycle");
+ try{
+  need(!id.empty() && !names_.count(id) && !terms.empty() &&
+       claims_.size()<=8192 && terms.size()<=8192-claims_.size(),"category weighted terminal shape");
+  need(endpoint.handle.session==session_,"category weighted terminal foreign endpoint");
+  const auto begin=claims_.size();
+  std::set<std::string> term_ids;
+  std::vector<Fr> coefficients;
+  coefficients.reserve(terms.size());
+  Writer declaration;
+  declaration.text("Classified/weighted-native-terminal/v1");
+  declaration.text(identity_);
+  declaration.text(id);
+  declaration.raw(encode(endpoint.handle));
+  declaration.number(terms.size());
+  const auto base=static_source_enabled_?staticBase():nullptr;
+  for(auto&term:terms){
+   const auto*indices=term.indices;
+   need(indices && !indices->empty() && indices->size()<=term.padded &&
+        !term.id.empty() && term_ids.insert(term.id).second && term.coefficient.isValid(),
+        "category weighted terminal invalid or duplicate term");
+   Claim c{term.id,"native-base/"+term.id,{},std::move(term.point),term.padded,
+    [this,base,indices](std::size_t j)->Located{
+     if(j>=indices->size())return {{},Fr(0),true};
+     const auto at=indices->at(j);
+     return {base?base->at(at):baseCoordinate(layout_,at),Fr(0),false};
+    }};
+   c.static_locator=bool(base);
+   prepareCategoryTerm(c,indices,nullptr,base?indices:nullptr);
+   declaration.text(c.id);
+   declaration.number(indices->size(),8);
+   declaration.number(c.padded,8);
+   declaration.number(c.point.size());
+   for(const auto&coordinate:c.point)declaration.scalar(coordinate);
+   declaration.scalar(term.coefficient);
+   declaration.raw(Bytes(c.map_digest.begin(),c.map_digest.end()));
+   coefficients.push_back(term.coefficient);
+   claims_.push_back(std::move(c));
+  }
+  const auto binding=r1::hash(declaration.b);
+  bindPublic(io_,"Classified/defer/"+std::to_string(category_declarations_.size()),declaration.b);
+  category_declarations_.push_back({id,endpoint,binding,begin,claims_.size(),std::move(coefficients)});
+  names_.insert(id);
+ }catch(...){category_failed_=true;category_auth_.reset();throw;}
+}
+
 void Commitments::deferBaseMapped(const std::string&id,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>index,const Hidden&h,const std::vector<Fr>&q,const void*descriptor){need(actual>0 && actual<=padded,"classified base claim shape");
  if(static_source_enabled_){auto base=staticBase();Claim c{id,"native-base/"+id,h,q,padded,[base,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};return {base->at(index(j)),Fr(0),false};}};c.static_locator=true;deferTrusted(std::move(c),descriptor);return;}
  deferTrusted({id,"native-base/"+id,h,q,padded,[this,index=std::move(index),actual](std::size_t j)->Located{if(j>=actual)return {{},Fr(0),true};auto at=index(j);need(at<baseSize(layout_),"classified base map out of bounds");return {baseCoordinate(layout_,at),Fr(0),false};}},descriptor);}

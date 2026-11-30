@@ -77,6 +77,17 @@ void applySqueezeCoverage(Coverage&coverage,const CircuitSqueezePlan&plan){
                                 node.master_size[port],0});
   }
  }
+ if(plan.mode==SqueezeMode::full || plan.mode==SqueezeMode::matrix)for(const auto&group:plan.matrix_groups){
+  for(unsigned operand:{0u,1u}){
+   for(auto member:group.canonical)
+    for(unsigned branch:{0u,1u}){
+     const auto id="gkr/layer/"+std::to_string(member)+"/terminal/"+(operand?"v":"u")+"/"+std::to_string(branch);
+     need(canonical.insert(id).second,"Squeezed matrix lane terminal duplication");
+    }
+   coverage.required.push_back({matrixEndpointId(group.id,operand),"GKR_MASTER_TERMINAL",
+                                hex(plan.digest),2*group.canonical.size(),0});
+  }
+ }
  const auto oldCount=coverage.required.size();
  coverage.required.erase(std::remove_if(coverage.required.begin(),coverage.required.end(),
   [&](const auto&item){return canonical.count(item.id)!=0;}),coverage.required.end());
@@ -190,7 +201,10 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
   const auto squeezeStarted=PhaseClock::now();
   squeeze=buildSqueezePlan(publicArtifacts->graph(),ctx.plan.shape.sequence_length,squeezeMode);
   applySqueezeCoverage(plan,*squeeze);
-  liveSuite=masked::singleEnabled()?fs::squeezeAllMaskedFull12Suite:fs::squeezeFull12Suite;
+  const bool directMatrix=squeeze->mode!=SqueezeMode::ordinary && !squeeze->matrix_groups.empty();
+  liveSuite=!directMatrix?
+   (masked::singleEnabled()?fs::squeezeAllMaskedFull12Suite:fs::squeezeFull12Suite):
+   (masked::singleEnabled()?fs::squeezeDirectAllMaskedFull12Suite:fs::squeezeDirectFull12Suite);
   phaseDetail("startup","squeeze-plan",phaseSeconds(squeezeStarted));
  }
 #endif
@@ -240,6 +254,8 @@ instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::sin
  startupPhase=PhaseClock::now();
  fs::Binding fsBinding{
 #ifdef R7_FS_FULL12
+ (std::string_view(liveSuite)==fs::squeezeDirectAllMaskedFull12Suite)?"Full12SqueezedDirectAllMasked":
+ (std::string_view(liveSuite)==fs::squeezeDirectFull12Suite)?"Full12SqueezedDirect":
  squeeze?(masked::singleEnabled()?"Full12SqueezedAllMasked":"Full12Squeezed"):
           (masked::singleEnabled()?"Full12AllMasked":"Full12NativeMasked"),
 #else

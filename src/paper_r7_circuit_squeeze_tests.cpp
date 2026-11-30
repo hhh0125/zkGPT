@@ -7,6 +7,7 @@
 #include "paper_r7_stage2_opening.hpp"
 #include <prover.hpp>
 #include <iostream>
+#include <set>
 
 using namespace zkgpt::r7::oneblock;
 
@@ -217,6 +218,16 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
     const auto reduced = runSqueezedGKR(*wire, graph, plan, isP ? &witness : nullptr, rng);
     if (matrices) need(reduced.matrices == 1, "Expected one masked sumcheck for both matrix lanes and members");
     else need(reduced.layers == 2 && reduced.terminals.size() == 2, "Squeezed ordinary execution shape");
+    auto openFunctional = [&](const std::string& label, const Hidden& value, const std::vector<Fr>& functional) {
+        stage2::ScopedIO scoped(*wire, label);
+        hyrax_a3::DotWitness opening;
+        if (isP) {
+            opening.values = witness.val[0];
+            opening.blind = blind;
+            opening.evaluation = value;
+        }
+        hyrax_a3::dotProduct(scoped, commitment, value.handle, functional, isP ? &opening : nullptr, rng);
+    };
     for (const auto& term : reduced.terminals) {
         std::vector<Fr> functional(graph.circuit[0].size, Fr(0));
         const auto weights = r1::weights(term.point);
@@ -231,14 +242,37 @@ void proveFixture(const std::string& mode, const std::string& path, SqueezeMode 
         const auto proofLabel = term.relation_id.empty() ?
             "fixture/terminal/" + std::to_string(term.layer) + "/" + std::to_string(term.port) + "/" +
                 std::to_string(term.matrix_point) : term.relation_id;
-        stage2::ScopedIO scoped(*wire, proofLabel);
-        hyrax_a3::DotWitness opening;
-        if (isP) {
-            opening.values = witness.val[0];
-            opening.blind = blind;
-            opening.evaluation = term.value;
+        openFunctional(proofLabel, term.value, functional);
+    }
+    if (matrices) {
+        const auto& group = plan.matrix_groups.at(0);
+        need(group.canonical.size() == count && group.padded_members >= count &&
+             reduced.matrix_endpoints.size() == 2, "matrix endpoint cardinality");
+        std::set<std::pair<u32,unsigned>> expectedLanes;
+        for (auto canonical : group.canonical)
+            for (unsigned branch : {0u,1u}) expectedLanes.emplace(canonical,branch);
+        for (unsigned operand : {0u,1u}) {
+            const auto& endpoint = reduced.matrix_endpoints.at(operand);
+            need(endpoint.operand == operand && endpoint.relation_id == matrixEndpointId(group.id,operand),
+                 "matrix endpoint operand identity");
+            std::vector<Fr> functional(graph.circuit[0].size, Fr(0));
+            auto uncovered = expectedLanes;
+            for (const auto& term : endpoint.terms) {
+                need(uncovered.erase({term.canonical,term.branch}) == 1, "matrix real lane omitted or duplicated");
+                const auto& canonical = graph.circuit.at(term.canonical);
+                const auto& indices = operand ? canonical.ori_id_v : canonical.ori_id_u;
+                for (std::size_t i = 0; i < indices.size(); ++i) {
+                    Fr weight = term.coefficient;
+                    for (unsigned bit = 0; bit < term.point.size(); ++bit)
+                        weight *= i & (std::size_t(1)<<bit) ? term.point[bit] : Fr(1)-term.point[bit];
+                    functional.at(indices[i]) += weight;
+                }
+            }
+            need(uncovered.empty(), "matrix real lane coverage");
+            if (isP) need(r1::dot(functional,witness.val[0]) == endpoint.value.value,
+                          "direct matrix endpoint differs from independently expanded dense functional");
+            openFunctional(endpoint.relation_id, endpoint.value, functional);
         }
-        hyrax_a3::dotProduct(scoped, commitment, term.value.handle, functional, isP ? &opening : nullptr, rng);
     }
     wire->finish();
     std::cout << wire->metadataJson() << '\n';

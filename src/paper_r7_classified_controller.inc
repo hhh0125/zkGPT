@@ -85,6 +85,14 @@
    need(indices.size()==t.actual,"classified native terminal source shape");
    mappings.emplace_back(&indices,t.padded);
   }
+  for(const auto&endpoint:pending.matrix_endpoints){
+   for(const auto&term:endpoint.terms){
+    const auto&l=terminalGraph.circuit.at(term.canonical);
+    const auto&indices=endpoint.operand?l.ori_id_v:l.ori_id_u;
+    need(term.point.size()<=24 && !indices.empty(),"classified matrix terminal source shape");
+    mappings.emplace_back(&indices,std::size_t{1}<<term.point.size());
+   }
+  }
   pcs.prepareStaticMappings(mappings,segmentedMappings);
  });
  std::set<std::string>objects,terminals;std::vector<VectorOracle>sources;
@@ -116,6 +124,18 @@
         "classified malformed squeezed terminal");
    pcs.deferSqueezedNativeTerminal(t.relation_id,*segmented[i],t.value,t.point);
   }
+ }
+ for(auto&endpoint:pending.matrix_endpoints){
+  need(terminals.insert(endpoint.relation_id).second,"classified repeated matrix endpoint");
+  std::vector<classified::WeightedNativeTerm> terms;
+  terms.reserve(endpoint.terms.size());
+  for(auto&term:endpoint.terms){
+   const auto&l=terminalGraph.circuit.at(term.canonical);
+   const auto&indices=endpoint.operand?l.ori_id_v:l.ori_id_u;
+   auto id="gkr/layer/"+std::to_string(term.canonical)+"/terminal/"+(endpoint.operand?"v":"u")+"/"+std::to_string(term.branch);
+   terms.push_back({std::move(id),&indices,std::size_t{1}<<term.point.size(),std::move(term.point),term.coefficient});
+  }
+  pcs.deferWeightedNativeTerminal(endpoint.relation_id,endpoint.value,std::move(terms));
  }
  std::set<std::string>requiredTerminals;for(auto&r:plan.required)if(r.family=="GKR_MASTER_TERMINAL")requiredTerminals.insert(r.id);need(terminals==requiredTerminals,"classified native terminal omission/substitution");
  });

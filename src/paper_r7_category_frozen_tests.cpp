@@ -421,6 +421,69 @@ void segmentedLifecycle(){
  Access::wrongSession(*f.c);
  rejects([&]{Access::bias(*f.c,0);},"cross-session");
 }
+void weightedGuards(){
+ const std::vector<u32> indices{1,2,3};
+ const std::vector<Fr> point{Fr(2),Fr(3)};
+ for(unsigned invalid=0;invalid<4;++invalid){
+  Fixture f;
+  auto h=oneblock::publicHidden(f.io,"weighted-guard",Fr(0));
+  std::vector<cl::WeightedNativeTerm> terms{{"lane/0",&indices,4,point,Fr(2)}};
+  if(invalid==0)terms.clear();
+  if(invalid==1)terms.push_back(terms.front());
+  if(invalid==2)terms[0].padded=2;
+  if(invalid==3)h.handle.session="other";
+  rejects([&]{f.c->deferWeightedNativeTerminal("weighted",h,terms);},"category weighted terminal");
+  const auto&labels=f.io.labels;
+  need(std::none_of(labels.begin(),labels.end(),[](const auto&label){
+   return label.rfind("CategoryInput/rho/",0)==0;
+  }),"weighted validation must precede aggregation");
+ }
+}
+void weightedProtocol(fs::FsIO&io,bool changed){
+ auto l=layout();
+ cl::Prepared prepared;
+ OSRandom rng;
+ std::vector<Fr>x;
+ for(unsigned j=0;j<13;++j)x.emplace_back(j+1);
+ cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},
+                   io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);
+ c.constrainBaseTails();
+ const std::vector<u32> a{0,13,12,0,25,38,24},b{16,16,22,4,12};
+ std::vector<cl::WeightedNativeTerm> terms{
+  {"lane/0",&a,8,{Fr(2),Fr(3),Fr(5)},Fr(17)},
+  {"lane/1",&b,8,{Fr(3),Fr(2),Fr(7)},-Fr(9)},
+  {"lane/2",&a,8,{Fr(6),Fr(2),Fr(3)},Fr(11)},
+  {"lane/3",&b,8,{Fr(2),Fr(2),Fr(5)},Fr(0)}
+ };
+ Fr expected=0;
+ for(const auto&term:terms){
+  const auto weights=r1::weights(term.point);
+  for(std::size_t j=0;j<term.indices->size();++j)
+   expected+=term.coefficient*weights[j]*Fr(term.indices->at(j)+1);
+ }
+ auto h=oneblock::exchangeHidden(io,"weighted/masked-endpoint",io.prover()?expected:Fr(0),io.prover()?&rng:nullptr);
+ if(changed)terms[1].coefficient+=Fr(1);
+ c.prepareStaticMappings({{&a,8},{&b,8}});
+ c.deferWeightedNativeTerminal("weighted/endpoint",h,terms);
+ need(c.claims()==1 && Access::shared(c,0,2) && Access::shared(c,1,3),"weighted claim/template cardinality");
+ for(unsigned j=0;j<terms.size();++j)Access::checkPrefrozen(c,j);
+ std::vector<Fr> coefficient;
+ for(const auto&term:terms)coefficient.push_back(term.coefficient);
+ for(unsigned root=0;root<3;++root){
+  std::vector<Fr> reference(13,Fr(0));
+  for(const auto&term:terms){
+   const auto weights=r1::weights(term.point);
+   for(std::size_t j=0;j<term.indices->size();++j){
+    const auto master=term.indices->at(j);
+    if(master/13==root)reference[master%13]+=term.coefficient*weights[j];
+   }
+  }
+  need(reference==Access::k(c,root,coefficient),"weighted PublicK dense differential");
+ }
+ c.authenticateUnifiedInput(x);
+ need(c.authenticated() && c.claims()==2 && c.logicalCommitments()==1,"weighted endpoint authentication");
+}
+
 void protocol(fs::FsIO&io,bool file,bool aggregate=false,bool prefreeze=false){auto l=layout();cl::Prepared prepared;OSRandom rng;std::vector<Fr>x;for(unsigned j=0;j<13;++j)x.emplace_back(j+1);cl::Commitments c(io,l,io.prover()?oneblock::Value([](std::size_t j){return Fr(j+1);}):oneblock::Value{},io.prover()?&prepared:nullptr,io.prover()?&rng:nullptr,x);c.constrainBaseTails();Access::budget(c,file?480:1u<<20,4u<<20);
  const std::size_t actual=aggregate || prefreeze?123:128;
  auto point=std::vector<Fr>(7,Fr(2));auto w=r1::weights(point);Fr value=0;for(std::size_t j=0;j<actual;++j)value+=w[j]*Fr((j*17+j*j)%39+1);
@@ -482,4 +545,4 @@ void directRunDifferential(){
  check(1<<20);
  check(640);
 }
-int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="segmented-prefreeze"){segmentedPrefreeze();return 0;}if(std::string(argv[1])=="segmented-template-reuse"){segmentedPrefreeze(true);return 0;}if(std::string(argv[1])=="segmented-guards"){segmentedGuards();return 0;}if(std::string(argv[1])=="segmented-lifecycle"){segmentedLifecycle();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";fs::Binding binding{"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate",std::string(argv[2])=="segmented");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char**argv){try{r1::init();if(argc==2){if(std::string(argv[1])=="squeezed-map"){squeezedMappingDifferential();return 0;}if(std::string(argv[1])=="segmented-prefreeze"){segmentedPrefreeze();return 0;}if(std::string(argv[1])=="segmented-template-reuse"){segmentedPrefreeze(true);return 0;}if(std::string(argv[1])=="weighted-guards"){weightedGuards();return 0;}if(std::string(argv[1])=="segmented-guards"){segmentedGuards();return 0;}if(std::string(argv[1])=="segmented-lifecycle"){segmentedLifecycle();return 0;}if(std::string(argv[1])=="parallel-templates"){parallelTemplates();concurrentFrozenStore();return 0;}if(std::string(argv[1])=="direct-run"){directRunDifferential();return 0;}if(std::string(argv[1])=="sparse-index"){sparseIndex();return 0;}if(std::string(argv[1])=="unbounded"){unboundedIndex();return 0;}if(std::string(argv[1])=="microbench"){microbench();return 0;}if(std::string(argv[1])=="template-bench"){sharedTemplate(false,true);return 0;}sharedTemplate(false);sharedTemplate(true);parallelTemplates();concurrentFrozenStore();compare(false);compare(true);fast(false);fast(true);zeroStride();negative();std::cout<<"PASS frozen RAM/file, coefficients/bias/endpoint, budget/lifecycle/source guards, exact single scan\n";return 0;}need(argc==4,"prove|verify ram|file|aggregate PROOF");bool p=std::string(argv[1])=="prove";const std::string mode(argv[2]);const bool weighted=mode=="weighted" || mode=="weighted-changed";fs::Binding binding{weighted?"Full12SqueezedDirectAllMasked":"OneblockSingleHyrax","category-frozen-mapping-test",fs::generatorIdentity(),Bytes{1,2,3}};std::unique_ptr<fs::FsIO>io;if(p)io=std::make_unique<fs::FsProverIO>(argv[3],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[3],binding);if(weighted)weightedProtocol(*io,mode=="weighted-changed");else protocol(*io,std::string(argv[2])=="file",std::string(argv[2])=="aggregate",std::string(argv[2])=="segmented");io->finish();std::cout<<io->metadataJson()<<'\n';return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

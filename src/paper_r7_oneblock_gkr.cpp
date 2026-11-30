@@ -401,7 +401,6 @@ struct MatrixLane {
  std::size_t offset;
  Fr weight;
  std::vector<Fr> row, column;
- std::array<std::vector<Fr>,2> factors;
 };
 
 void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&plan,
@@ -454,13 +453,23 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
     const auto member=memberStart+j;
     need(group.canonical.at(member)==node.members[j].canonical,"Matrix group member order");
     const auto offset=(port*group.padded_members+member)*group.inner;
-    lanes.push_back({group.canonical[member],port,offset,weights.at(inputIndex)*selector.at(j),row,column,{}});
+    lanes.push_back({group.canonical[member],port,offset,weights.at(inputIndex)*selector.at(j),row,column});
    }
    ++inputIndex;
   }
   memberStart+=node.members.size();
  }
- need(memberStart==group.canonical.size(),"Matrix group member coverage");
+ need(memberStart==group.canonical.size() && lanes.size()==2*memberStart,
+      "Matrix group member coverage");
+ std::vector<bool> covered(lanesWidth,false);
+ for(const auto&lane:lanes){
+  const auto selector=lane.offset/group.inner;
+  need(lane.offset%group.inner==0 && selector<lanesWidth &&
+       selector/group.padded_members==lane.port && selector%group.padded_members<memberStart &&
+       group.canonical.at(selector%group.padded_members)==lane.canonical && !covered[selector],
+       "Matrix group lane omission, duplication or padding substitution");
+  covered[selector]=true;
+ }
 
  using Clock=std::chrono::steady_clock;
  const auto start=Clock::now();
@@ -472,10 +481,9 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
    const auto rows=r1::weights(lane.row),columns=r1::weights(lane.column);
    detail::MatrixArithmetic contraction;
    contraction.materialize(group.inner,p->val[0],l.ori_id_u,rows,l.ori_id_v,columns);
-   lane.factors=std::move(contraction.values);
    for(std::size_t k=0;k<group.inner;++k){
-    arithmetic.values[0][lane.offset+k]=lane.weight*lane.factors[0][k];
-    arithmetic.values[1][lane.offset+k]=lane.factors[1][k];
+    arithmetic.values[0][lane.offset+k]=lane.weight*contraction.values[0][k];
+    arithmetic.values[1][lane.offset+k]=contraction.values[1][k];
    }
   }
  }
@@ -484,28 +492,18 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
  const auto sumcheckSeconds=std::chrono::duration<double>(Clock::now()-start).count()-factorSeconds;
  need(reduction.endpoints.size()==2 && reduction.point.size()==bits(width),"Matrix batch reduction geometry");
  const std::vector<Fr> inner(reduction.point.begin(),reduction.point.begin()+innerBits);
- const auto innerWeights=r1::weights(inner);
  const auto laneWeights=r1::weights(std::vector<Fr>(reduction.point.begin()+innerBits,reduction.point.end()));
  for(unsigned operand:{0u,1u}){
-  std::vector<Hidden> terms;
-  std::vector<Fr> coefficients;
+  GKRMatrixEndpoint endpoint{matrixEndpointId(group.id,operand),operand,reduction.endpoints[operand],{}};
+  endpoint.terms.reserve(lanes.size());
   for(const auto&lane:lanes){
    auto point=inner;
    const auto&tail=operand?lane.column:lane.row;
    point.insert(point.end(),tail.begin(),tail.end());
-   const auto name=role+"/member/"+std::to_string(lane.canonical)+"/"+std::to_string(lane.port)+"/"+std::to_string(operand);
-   auto term=exchangeHidden(io,name,io.prover()?r1::dot(lane.factors[operand],innerWeights):Fr(0),rng);
-   terminal(io,pending,graph,lane.canonical,operand,lane.port,point,term);
-   terms.push_back(std::move(term));
-   coefficients.push_back(laneWeights.at(lane.offset/group.inner)*(operand?Fr(1):lane.weight));
+   endpoint.terms.push_back({lane.canonical,lane.port,std::move(point),
+       laneWeights.at(lane.offset/group.inner)*(operand?Fr(1):lane.weight)});
   }
-  const auto endpoint=derived(io,role+"/mapped-endpoint/"+std::to_string(operand),terms,coefficients);
-  std::vector<Hidden> equal{reduction.endpoints[operand],endpoint};
-  Relations relation;
-  relation.role=role+"/bind-endpoint/"+std::to_string(operand);
-  relation.handles={equal[0].handle,equal[1].handle};
-  relation.linear={{Fr(1),Fr(-1)}};
-  sigma(io,relation,io.prover()?&equal:nullptr,rng);
+  pending.matrix_endpoints.push_back(std::move(endpoint));
  }
  ++pending.matrices;
  pending.rounds+=reduction.point.size();
@@ -513,7 +511,8 @@ void batchMatrices(IO&io,const layeredCircuit&graph,const CircuitSqueezePlan&pla
           <<",\"padded_members\":"<<group.padded_members<<",\"rounds\":"<<reduction.point.size()
           <<",\"batch_rounds\":"<<bits(lanesWidth)<<",\"factor_seconds\":"<<factorSeconds
           <<",\"masked_sumcheck_seconds\":"<<sumcheckSeconds
-          <<",\"known_prover_factor_bytes\":"<<(io.prover()?(2*width+4*group.inner*group.canonical.size())*sizeof(Fr):0)
+          <<",\"known_prover_factor_bytes\":"<<(io.prover()?(2*width+2*group.inner)*sizeof(Fr):0)
+          <<",\"direct_endpoints\":2,\"weighted_terms\":"<<2*lanes.size()
           <<",\"endpoint_seconds\":"<<std::chrono::duration<double>(Clock::now()-start).count()-factorSeconds-sumcheckSeconds
           <<"}\n";
 }
@@ -617,8 +616,11 @@ PendingGKR runSqueezedGKR(IO&io,const layeredCircuit&graph,const CircuitSqueezeP
    ++pending.layers;
   }
  }
+ const auto ordinaryTerminals=std::count_if(pending.terminals.begin(),pending.terminals.end(),
+     [](const auto&terminal){return !terminal.canonical_members.empty();});
  std::cerr<<"GKR_SQUEEZE_USAGE {\"nodes\":"<<pending.layers<<",\"matrix_calls\":"<<pending.matrices
-          <<",\"carries\":"<<pending.carries<<",\"terminal_claims\":"<<pending.terminals.size()
+          <<",\"carries\":"<<pending.carries<<",\"terminal_claims\":"<<pending.terminals.size()+pending.matrix_endpoints.size()
+          <<",\"ordinary_terminals\":"<<ordinaryTerminals<<",\"matrix_terminals\":"<<pending.terminals.size()-ordinaryTerminals+pending.matrix_endpoints.size()
           <<",\"rounds\":"<<pending.rounds<<",\"plan_sha256\":\""<<hex(plan.digest)<<"\"}\n";
  checked(io,"gkr/public-output-evaluation");
  return pending;

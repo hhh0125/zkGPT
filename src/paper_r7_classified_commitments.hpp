@@ -51,6 +51,14 @@ struct AuthMetrics {std::uint64_t map_calls=0,map_coordinates=0,kernel_calls=0,k
  double map_cpu=0,kernel_cpu=0,weights_cpu=0,partial_cpu=0,kernel_wall=0,partial_wall=0,map_wall=0;};
 std::string unifiedInputIdentity(const Layout&,const std::vector<Fr>&public_x);
 single::Plan singlePlan(const Layout&,const std::vector<Fr>&public_x);
+struct WeightedNativeTerm {
+ std::string id;
+ const std::vector<std::uint32_t>* indices;
+ std::size_t padded;
+ std::vector<Fr> point;
+ Fr coefficient;
+};
+
 class Commitments {
  friend struct AuthenticationTestAccess;
  mutable AuthMetrics auth_metrics_;
@@ -101,7 +109,16 @@ class Commitments {
  explicit Authentication(std::size_t n,bool full12=false):Authentication(n,full12?256u<<20:map_limit,full12?256u<<20:weight_limit,4*(full12?256u<<20:map_limit)){}
  Authentication(std::size_t n,std::size_t maps,std::size_t weights,std::size_t files):map_budget(maps),weight_budget(weights),store(files),claims(n){}
 };
+ struct CategoryDeclaration {
+  std::string id;
+  Hidden endpoint;
+  Digest digest;
+  std::size_t begin, end;
+  std::vector<Fr> coefficients;
+ };
+ std::vector<CategoryDeclaration> category_declarations_;
  bool usesBaseCoordinates(const Claim&)const;
+ void prepareCategoryTerm(Claim&,const void*,const StaticSourceMap*,const std::vector<std::uint32_t>*);
  Fr prepareClaim(const Claim&,Authentication&,std::size_t)const;
  void prepareCategoryClaim(Claim&,Authentication&,std::size_t,const void*descriptor,const StaticSourceMap*,const std::vector<std::uint32_t>*);
  void deferTrusted(Claim,const void*descriptor=nullptr,const StaticSourceMap*source=nullptr,const std::vector<std::uint32_t>*indices=nullptr);
@@ -154,10 +171,12 @@ class Commitments {
  // Both the descriptor and its borrowed vectors must survive authentication.
  void deferSqueezedNativeTerminal(const std::string&,const SegmentedTerminalMapping&,
                                   const Hidden&,const std::vector<Fr>&);
+ // Terms derive solely from verifier-owned native circuit wiring and challenges.
+ void deferWeightedNativeTerminal(const std::string&,const Hidden&,std::vector<WeightedNativeTerm>);
  // Protocol1(6),(7) candidate; real Oneblock replacement gate passed.
  void authenticateUnifiedInput(const std::vector<Fr>&public_x);
  bool authenticated()const{return authenticated_;}
- std::size_t claims()const{return claims_.size();}
+ std::size_t claims()const{return layout_.category_mode?category_declarations_.size():claims_.size();}
  const std::vector<Root>&roots()const{return roots_;}
  std::size_t logicalCommitments()const{return single_pc_?1:roots_.size();}
  const single::Public&singlePublic()const{need(bool(single_pc_),"single commitment mode required");return *single_pc_;}
