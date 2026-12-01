@@ -40,7 +40,7 @@ void proveDot(IO& io, const std::string& opening, const G1& xi, const Handle& ta
  statement.point(xi);
  statement.raw(encode(tau));
  for (const auto& coefficient : a) statement.scalar(coefficient);
- bindPublic(io, Large ? "A2L/statement" : "A2/statement", statement.b);
+ io.bindOpeningStatement(Large ? "A2L/statement" : "A2/statement", statement.b);
 
  const auto g = hyrax_a3::generatorView(n, workers);
  const auto p = parameters(1);

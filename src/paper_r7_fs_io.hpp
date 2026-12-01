@@ -23,7 +23,13 @@ inline constexpr const char* squeezeDirectPublicFull12Suite="R7-FULL12-CIRCUIT-S
 inline constexpr const char* squeezeDirectPublicAllMaskedFull12Suite="R7-FULL12-CIRCUIT-SQUEEZE-DIRECT-MATRIX-ENDPOINT-NATIVE-AND-LASSO-MASKED-SINGLE-HYRAX-PUBLIC-DETERMINISTIC-MAPPING-v3";
 inline constexpr const char* hashSuite="SHA256-REJECT-LE32-NONZERO-v1";
 inline constexpr const char* verifiedStatus="FS_NIZK_CANDIDATE_VERIFIED";
-struct Binding {std::string proof_type,context,parameter_id;Bytes public_instance;};
+enum class PublicBinding { Full, Virtual, Digest };
+PublicBinding configuredPublicBinding();
+struct Binding {
+ std::string proof_type,context,parameter_id;
+ Bytes public_instance;
+ PublicBinding public_binding=PublicBinding::Full;
+};
 std::string generatorIdentity(const std::vector<G1>& trusted_extra={},bool compact=false);
 class CanonicalTranscript {
  struct Impl;std::unique_ptr<Impl>impl_;
@@ -39,6 +45,7 @@ class FsIO:public IO {
  protected:FsIO(bool prover,const std::string&path,const Binding&);
  public:~FsIO()override;FsIO(const FsIO&)=delete;FsIO&operator=(const FsIO&)=delete;
  bool prover()const override;std::string session()const override;
+ bool bindOpeningStatement(const std::string&,const Bytes&)override;
  Bytes message(const std::string&,const Bytes& = {})override;Fr coin(const std::string&)override;Digest prefix()const override;
  void finish();std::uint64_t frames()const;std::uint64_t wireBytes()const;std::uint64_t proofBytes()const;
  std::string metadataJson()const;

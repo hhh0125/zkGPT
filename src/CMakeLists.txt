@@ -213,6 +213,7 @@ if(ZKGPT_NATIVE_MASKED_TESTS)
  target_link_libraries(r7_hyrax_a2_tests PRIVATE paper_r7)
  target_link_options(r7_hyrax_a2_tests PRIVATE -Wl,--gc-sections)
  add_test(NAME r7_hyrax_a2 COMMAND r7_hyrax_a2_tests)
+ add_test(NAME r7_opening_public_binding COMMAND r7_hyrax_a2_tests public-binding)
 endif()
 
 if(ZKGPT_NATIVE_MASKED_TESTS)

@@ -86,4 +86,8 @@ Hidden hide(const std::string&sid,const std::string&role,const Fr&v,Random&rng){
 Hidden combine(const std::string&sid,const std::string&role,const std::vector<Hidden>&h,const std::vector<Fr>&a){need(h.size()==a.size(),"R7 handle combination shape");Hidden out;out.handle.session=sid;out.handle.role=role;out.handle.point.clear();for(std::size_t i=0;i<h.size();++i){need(h[i].handle.session==sid,"R7 cross-session handle");out.value+=a[i]*h[i].value;out.blind+=a[i]*h[i].blind;out.handle.point+=h[i].handle.point*a[i];}return out;}
 std::string hex(const Digest&d){static const char*digits="0123456789abcdef";std::string out;for(auto c:d){out+=digits[c>>4];out+=digits[c&15];}return out;}
 void bindPublic(IO&io,const std::string&label,const Bytes&b){need(io.message(label,b)==b,"R7 public statement/parent binding mismatch");}
+bool IO::bindOpeningStatement(const std::string&label,const Bytes&bytes){
+ bindPublic(*this,label,bytes);
+ return true;
+}
 }

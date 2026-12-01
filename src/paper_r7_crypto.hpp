@@ -44,7 +44,10 @@ class IO{
  public:
  IO()=default;IO(const IO&)=delete;IO&operator=(const IO&)=delete;
  virtual std::shared_ptr<const void>transcriptOwner()const{return transcript_owner_;}
-virtual ~IO()=default;virtual bool prover()const=0;virtual std::string session()const=0;virtual Bytes message(const std::string&,const Bytes& = {})=0;virtual Fr coin(const std::string&)=0;virtual Digest prefix()const=0;};
+ // Bind a statement computed independently by both participants.
+ // Returns true when the statement was transmitted as a message.
+ virtual bool bindOpeningStatement(const std::string& label,const Bytes& bytes);
+ virtual ~IO()=default;virtual bool prover()const=0;virtual std::string session()const=0;virtual Bytes message(const std::string&,const Bytes& = {})=0;virtual Fr coin(const std::string&)=0;virtual Digest prefix()const=0;};
 void bindPublic(IO&,const std::string&,const Bytes&);
 struct Query{std::vector<Fr>point;Handle evaluation;};
 // Each call binds all PC/query/handle bytes before one audit and K<=4 cores.

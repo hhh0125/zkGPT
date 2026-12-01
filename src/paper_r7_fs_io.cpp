@@ -60,8 +60,16 @@ const char* bindingSuite(const Binding&b){
  return full12(b)?full12Suite:suite;
 }
 void validate(const Binding&b){need((full12(b) || b.proof_type=="OneblockAllMasked" || b.proof_type=="OneblockNativeMasked" || b.proof_type=="OneblockSingleHyrax" || b.proof_type=="OneblockUnified" || b.proof_type=="Oneblock" || b.proof_type=="ClassifiedProbe" || b.proof_type=="Unit") && !b.context.empty() && b.context.size()<=256 && hexadecimal(b.parameter_id) && !b.public_instance.empty() && b.public_instance.size()<=payloadLimit,"FS independent public binding bounds");}
-Bytes header(const Binding&b,const Bytes&nonce){Writer w;w.text("ZKGPT-R7-FS-PROOF");w.number(1);w.text(bindingSuite(b));w.text(hashSuite);w.text("typed-u64le-events-v1");w.text(b.proof_type);w.text(b.context);w.text(b.parameter_id);w.raw(digestBytes(b.public_instance));w.raw(nonce);return w.b;}
-Bytes nonceFrom(const Bytes&h,const Binding&b){Reader r{h};need(r.text()=="ZKGPT-R7-FS-PROOF" && r.number()==1 && r.text()==bindingSuite(b) && r.text()==hashSuite && r.text()=="typed-u64le-events-v1","FS unknown suite/version/framing; no downgrade");need(r.text()==b.proof_type && r.text()==b.context && r.text()==b.parameter_id && r.raw(32)==digestBytes(b.public_instance),"FS external statement/context/parameter identity mismatch");auto n=r.raw(32);r.end();need(std::any_of(n.begin(),n.end(),[](auto x){return x!=0;}),"FS zero proof nonce");need(header(b,n)==h,"FS noncanonical header");return n;}
+const char* framing(PublicBinding mode){
+ switch(mode){
+  case PublicBinding::Full:return "typed-u64le-events-v1";
+  case PublicBinding::Virtual:return "typed-u64le-events-v2-opening-virtual";
+  case PublicBinding::Digest:return "typed-u64le-events-v2-opening-sha256";
+ }
+ throw std::runtime_error("FS invalid opening binding mode");
+}
+Bytes header(const Binding&b,const Bytes&nonce){Writer w;w.text("ZKGPT-R7-FS-PROOF");w.number(1);w.text(bindingSuite(b));w.text(hashSuite);w.text(framing(b.public_binding));w.text(b.proof_type);w.text(b.context);w.text(b.parameter_id);w.raw(digestBytes(b.public_instance));w.raw(nonce);return w.b;}
+Bytes nonceFrom(const Bytes&h,const Binding&b){Reader r{h};need(r.text()=="ZKGPT-R7-FS-PROOF" && r.number()==1 && r.text()==bindingSuite(b) && r.text()==hashSuite && r.text()==framing(b.public_binding),"FS unknown suite/version/framing; no downgrade");need(r.text()==b.proof_type && r.text()==b.context && r.text()==b.parameter_id && r.raw(32)==digestBytes(b.public_instance),"FS external statement/context/parameter identity mismatch");auto n=r.raw(32);r.end();need(std::any_of(n.begin(),n.end(),[](auto x){return x!=0;}),"FS zero proof nonce");need(header(b,n)==h,"FS noncanonical header");return n;}
 }
 namespace {
 class CanonicalEventTrace {
@@ -135,9 +143,20 @@ std::string generatorIdentity(const std::vector<G1>&extra,bool compact){
            <<",\"encode_wall_seconds\":"<<encode_seconds<<",\"hash_wall_seconds\":"<<elapsed(hash_start)<<"}\n";
  return result;
 }
+PublicBinding configuredPublicBinding(){
+ const auto* value=std::getenv("ZKGPT_PUBLIC_BINDING");
+ const std::string_view mode=value?value:"full";
+ if(mode=="full")return PublicBinding::Full;
+ if(mode=="virtual")return PublicBinding::Virtual;
+ if(mode=="digest")return PublicBinding::Digest;
+ throw std::runtime_error("FS invalid ZKGPT_PUBLIC_BINDING");
+}
 struct FsIO::Impl {
  bool prover,finished=false;int fd=-1,dir=-1;std::string final_name,temp_name,sid;std::unique_ptr<CanonicalTranscript>transcript;Hash file_hash;std::uint64_t total=0,max_payload=0,file_syscalls=0,limit=byteLimit;std::string suite_name=suite;std::array<std::uint8_t,65536>buffer{};std::size_t used=0,cursor=0;double io_seconds=0, frame_seconds=0;struct stat original{};
- explicit Impl(bool p):prover(p){}~Impl(){if(fd>=0)::close(fd);if(dir>=0)::close(dir);}
+ PublicBinding public_binding;
+ std::uint64_t opening_statements=0, opening_payload_bytes=0, opening_omitted_wire_bytes=0;
+ double opening_digest_seconds=0;
+ explicit Impl(bool p, PublicBinding mode):prover(p),public_binding(mode){}~Impl(){if(fd>=0)::close(fd);if(dir>=0)::close(dir);}
  void writeExact(const std::uint8_t*p,std::size_t n){auto t=Clock::now();std::size_t at=0;while(at<n){++file_syscalls;auto k=::write(fd,p+at,n-at);if(k<0 && errno==EINTR)continue;need(k>0,"FS truncated proof or file IO failure");at+=std::size_t(k);}io_seconds+=elapsed(t);}
  void flush(){if(used){writeExact(buffer.data(),used);used=0;}}
  void transfer(std::uint8_t*p,std::size_t n){need(n<=limit-total,"FS proof byte budget");std::size_t at=0;
@@ -154,7 +173,7 @@ struct FsIO::Impl {
  void sendEvent(char tag,const std::string&label,const Bytes&b){send(eventHeader(tag,transcript->events(),label,b.size()));send(b);max_payload=std::max<std::uint64_t>(max_payload,b.size());}
  Bytes readEvent(char tag,const std::string&label){auto b=receive(17);Reader h{b};need(h.number(1)==std::uint8_t(tag) && h.number(8)==transcript->events(),"FS reordered/unknown event or sequence");auto n=h.number(8);h.end();need(n==label.size() && n>0 && n<=256,"FS unexpected label length");auto text=receive(n);need(text==Bytes(label.begin(),label.end()),"FS unexpected/reordered message label");b=receive(8);Reader length{b};auto size=length.number(8);length.end();need(size<=payloadLimit && size<=limit-total,"FS message length bound");max_payload=std::max<std::uint64_t>(max_payload,size);return receive(size);}
 };
-FsIO::FsIO(bool p,const std::string&path,const Binding&b):impl_(std::make_unique<Impl>(p)){
+FsIO::FsIO(bool p,const std::string&path,const Binding&b):impl_(std::make_unique<Impl>(p,b.public_binding)){
  validate(b);auto&v=*impl_;v.limit=full12(b)?64ull<<30:byteLimit;v.suite_name=bindingSuite(b);Bytes h;
  if(p){OSRandom random;auto nonce=random.bytes(32);h=header(b,nonce);std::filesystem::path target(path);auto parent=target.parent_path();if(parent.empty())parent=".";v.final_name=target.filename().string();need(!v.final_name.empty() && v.final_name!="." && v.final_name!=".." && v.final_name.size()<=128,"FS output filename");v.dir=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);need(v.dir>=0,"FS output directory");struct stat st{};need(fstat(v.dir,&st)==0 && st.st_uid==getuid(),"FS output directory ownership");errno=0;need(fstatat(v.dir,v.final_name.c_str(),&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT,"FS output exists; no overwrite");v.temp_name=v.final_name+".partial."+hex(r1::hash(nonce));v.fd=::openat(v.dir,v.temp_name.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);need(v.fd>=0,"FS exclusive temporary output");Writer start;start.raw(Bytes{'Z','K','R','7','F','S','1',0});start.number(h.size());v.send(start.b);v.send(h);
  }else{v.fd=::open(path.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);need(v.fd>=0 && fstat(v.fd,&v.original)==0 && S_ISREG(v.original.st_mode) && v.original.st_size>0 && std::uint64_t(v.original.st_size)<=v.limit,"FS regular bounded proof input");auto magic=v.receive(12);Reader r{magic};need(r.raw(8)==Bytes({'Z','K','R','7','F','S','1',0}),"FS magic: interactive/foreign proof rejected");auto n=r.number();r.end();need(n>0 && n<=4096,"FS header length bound");h=v.receive(n);nonceFrom(h,b);}
@@ -163,6 +182,29 @@ FsIO::FsIO(bool p,const std::string&path,const Binding&b):impl_(std::make_unique
 FsIO::~FsIO()=default;
 bool FsIO::prover()const{return impl_->prover;}std::string FsIO::session()const{return impl_->sid;}Digest FsIO::prefix()const{return impl_->transcript->prefix();}
 Bytes FsIO::message(const std::string&s,const Bytes&b){auto&v=*impl_;need(!v.finished,"FS closed session");Bytes out;auto frame_started=Clock::now();if(v.prover){v.sendEvent('P',s,b);out=b;}else out=v.readEvent('P',s);v.frame_seconds+=elapsed(frame_started);v.transcript->message(s,out);return out;}
+bool FsIO::bindOpeningStatement(const std::string& label,const Bytes& statement){
+ auto& v=*impl_;
+ need(!v.finished,"FS closed session");
+ ++v.opening_statements;
+ v.opening_payload_bytes+=statement.size();
+ if(v.public_binding==PublicBinding::Full){
+  return IO::bindOpeningStatement(label,statement);
+ }
+ const auto frame=eventHeader('P',v.transcript->events(),label,statement.size());
+ v.opening_omitted_wire_bytes+=frame.size()+statement.size();
+ if(v.public_binding==PublicBinding::Virtual){
+  v.transcript->message(label,statement);
+  return false;
+ }
+ Hash hash;
+ hash.text("zkGPT.R7.FS.opening-statement.SHA256.v1");
+ hash.add(frame);
+ hash.add(statement);
+ const auto digest=hash.digest();
+ v.opening_digest_seconds+=hash.seconds;
+ v.transcript->message(label,bytes(digest));
+ return false;
+}
 Fr FsIO::coin(const std::string&s){need(!impl_->finished,"FS closed session");return impl_->transcript->coin(s);}
 void FsIO::finish(){auto&v=*impl_;need(!v.finished,"FS repeated completion");Writer w;w.number(v.transcript->events(),8);w.number(v.transcript->messages(),8);w.number(v.transcript->coins(),8);w.raw(bytes(prefix()));w.raw(bytes(v.transcript->challengeDigest()));
  if(v.prover){v.sendEvent('F',"end",w.b);v.flush();auto t=Clock::now();need(::fsync(v.fd)==0,"FS proof fsync");need(::syscall(SYS_renameat2,v.dir,v.temp_name.c_str(),v.dir,v.final_name.c_str(),RENAME_NOREPLACE)==0,"FS atomic no-replace publication");need(::fsync(v.dir)==0,"FS directory fsync");v.io_seconds+=elapsed(t);
@@ -170,5 +212,5 @@ void FsIO::finish(){auto&v=*impl_;need(!v.finished,"FS repeated completion");Wri
  v.transcript->finishTrace();v.finished=true;
 }
 std::uint64_t FsIO::frames()const{return impl_->transcript->events();}std::uint64_t FsIO::wireBytes()const{return impl_->total;}std::uint64_t FsIO::proofBytes()const{return impl_->total;}
-std::string FsIO::metadataJson()const{auto&v=*impl_;std::ostringstream o;o<<"{\"security_status\":\"FS_NIZK_CANDIDATE\",\"suite\":\""<<v.suite_name<<"\",\"session\":\""<<v.sid<<"\",\"complete\":"<<(v.finished?"true":"false")<<",\"proof_bytes\":"<<v.total<<",\"proof_sha256\":\""<<hex(v.file_hash.digest())<<"\",\"transcript_digest\":\""<<hex(prefix())<<"\",\"challenge_digest\":\""<<hex(v.transcript->challengeDigest())<<"\",\"challenges\":"<<v.transcript->coins()<<",\"prover_messages\":"<<v.transcript->messages()<<",\"events\":"<<frames()<<",\"field_rejections\":"<<v.transcript->rejections()<<",\"hash_seconds\":"<<v.transcript->seconds()+v.file_hash.seconds<<",\"file_io_seconds\":"<<v.io_seconds<<",\"message_frame_io_and_framing_seconds\":"<<v.frame_seconds<<",\"file_syscalls\":"<<v.file_syscalls<<",\"file_buffer_bytes\":"<<v.buffer.size()<<",\"max_message_payload_bytes\":"<<v.max_payload<<",\"production_gate\":\"BLOCKED_CRYPTOGRAPHIC_DESIGN\",\"may_enter_stage2\":false}";return o.str();}
+std::string FsIO::metadataJson()const{auto&v=*impl_;std::ostringstream o;o<<"{\"security_status\":\"FS_NIZK_CANDIDATE\",\"suite\":\""<<v.suite_name<<"\",\"session\":\""<<v.sid<<"\",\"complete\":"<<(v.finished?"true":"false")<<",\"proof_bytes\":"<<v.total<<",\"proof_sha256\":\""<<hex(v.file_hash.digest())<<"\",\"transcript_digest\":\""<<hex(prefix())<<"\",\"challenge_digest\":\""<<hex(v.transcript->challengeDigest())<<"\",\"challenges\":"<<v.transcript->coins()<<",\"prover_messages\":"<<v.transcript->messages()<<",\"events\":"<<frames()<<",\"field_rejections\":"<<v.transcript->rejections()<<",\"hash_seconds\":"<<v.transcript->seconds()+v.file_hash.seconds+v.opening_digest_seconds<<",\"file_io_seconds\":"<<v.io_seconds<<",\"message_frame_io_and_framing_seconds\":"<<v.frame_seconds<<",\"file_syscalls\":"<<v.file_syscalls<<",\"file_buffer_bytes\":"<<v.buffer.size()<<",\"max_message_payload_bytes\":"<<v.max_payload<<",\"proof_framing\":\""<<framing(v.public_binding)<<"\",\"opening_statement_count\":"<<v.opening_statements<<",\"opening_statement_payload_bytes\":"<<v.opening_payload_bytes<<",\"opening_statement_omitted_wire_bytes\":"<<v.opening_omitted_wire_bytes<<",\"opening_statement_digest_seconds\":"<<v.opening_digest_seconds<<",\"production_gate\":\"BLOCKED_CRYPTOGRAPHIC_DESIGN\",\"may_enter_stage2\":false}";return o.str();}
 }

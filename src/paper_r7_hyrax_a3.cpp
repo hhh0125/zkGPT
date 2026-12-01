@@ -285,7 +285,9 @@ void dotProduct(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const
  perf4::Scope transaction(io.prover()?"A3/argument/P":"A3/argument/V",tau.role,a.size());
  dimension(a.size());need(tau.session==io.session(),"R7 HiddenScalar session/role identity mismatch");need(std::any_of(a.begin(),a.end(),[](const Fr&f){return !f.isZero();}),"A3 zero public vector unsupported: INCOMPLETE");
  Writer binding;binding.text(suite);binding.text(messageVersion);binding.text(crypto::suite);binding.text(io.session());auto parent=io.prefix();binding.raw(Bytes(parent.begin(),parent.end()));binding.number(a.size());binding.point(xi);binding.raw(encode(tau));for(auto&f:a)binding.scalar(f);
- publicBinding(io,"A3/statement",binding.b);auto g=generatorView(a.size());
+ measurement().public_payload_bytes+=binding.b.size();
+ io.bindOpeningStatement("A3/statement",binding.b);
+ auto g=generatorView(a.size());
  if(io.prover())need(w && rng && w->values.size()==a.size(),"A3 private input shape");
  auto start=std::chrono::steady_clock::now();knowledge(io,xi,tau,g.data(),g.size(),w,rng);auto next=std::chrono::steady_clock::now();measurement().guard_seconds+=std::chrono::duration<double>(next-start).count();prooflog(io,xi,tau,a,g.data(),w,rng,workers);measurement().core_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-next).count();
 }

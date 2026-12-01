@@ -3,6 +3,8 @@
 #include "paper_r7_parallel_fold.hpp"
 #include "paper_r7_perf5_profile.hpp"
 #include "paper_r7_product_polynomial.hpp"
+#include <cstdlib>
+#include <string_view>
 
 namespace zkgpt::r7::oneblock::detail {
 // Work units differ by kernel. With a configured 32-thread pool, small
@@ -15,6 +17,16 @@ inline constexpr std::size_t product_later_fold_minimum=1024;
 inline constexpr std::size_t product_leaf_minimum=1024;
 inline constexpr std::size_t product_weight_minimum=8192;
 inline constexpr std::size_t product_fingerprint_minimum=2048;
+
+inline bool optimizedLassoKernel(){
+ static const bool optimized=[]{
+  const auto* value=std::getenv("ZKGPT_LASSO_KERNEL");
+  const std::string_view mode=value?value:"baseline";
+  crypto::need(mode=="baseline" || mode=="optimized","invalid ZKGPT_LASSO_KERNEL");
+  return mode=="optimized";
+ }();
+ return optimized;
+}
 
 inline unsigned productPartitions(std::size_t count, const NativeWorkers& workers, std::size_t minimum){
  const auto usable=nativePartitions(count,workers,minimum);
@@ -108,6 +120,27 @@ polynomial::Cubic<Fr> singleProductCoefficients(std::size_t width,const Load& lo
 template<class Load>
 polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& load,const std::array<Fr,2>& alpha,
                                                const Fr* rho,NativeWorkers& workers,const Fr& equality_prefix=Fr(1)){
+ if(rho && optimizedLassoKernel()){
+  // Accumulate the evaluations at 0 and 1 and the leading coefficient.
+  // Interpolation is linear, so the two subtractions per child and pair
+  // can be deferred until after the sum and the Product01 blend.
+  const auto sums=reduceProductPairs<6>(width/2,workers,[&](auto& sum,std::size_t i){
+   const Fr shared=load(0,i)+load(0,i+1);
+   for(unsigned b=0;b<2;++b){
+    const auto k=1+2*b;
+    const Fr a=load(k,i),a1=load(k,i+1),b0=load(k+1,i),b1=load(k+1,i+1);
+    sum[3*b]+=shared*(a*b0);
+    sum[3*b+1]+=shared*(a1*b1);
+    sum[3*b+2]+=shared*((a1-a)*(b1-b0));
+   }
+  },12,11,14,9,product_polynomial_minimum);
+  const polynomial::Quadratic<Fr> left{sums[0],sums[1],sums[2]},right{sums[3],sums[4],sums[5]};
+  auto blended=polynomial::blend(left,right,alpha);
+  blended[1]-=blended[0];
+  blended[1]-=blended[2];
+  const Fr constant=Fr(1)-*rho;
+  return polynomial::convolve(blended,equality_prefix*constant,equality_prefix*(*rho-constant));
+ }
  if(rho){
   const auto sums=reduceProductPairs<6>(width/2,workers,[&](auto& sum,std::size_t i){
    const Fr shared=load(0,i)+load(0,i+1);

@@ -103,6 +103,7 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  Mask mask(io,r1::log2exact(n),aggregate,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(5);std::vector<Fr>point;Fr equality_prefix=1;std::size_t current=n;unsigned round=0;
  while(current>1){
+  perf5::RoundProfile profile(current,round,io.prover());
   Timer timer(measurement.seconds[4]);std::vector<Fr>coeff(4,Fr(0));
   if(io.prover()){
    perf5::Scope polynomial_time(perf5::Polynomial);
@@ -133,6 +134,7 @@ Reduction single(IO&io,std::size_t n,const Hidden&initial,const std::vector<Valu
  Mask mask(io,r1::log2exact(n),initial,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(3);std::vector<Fr>point;std::size_t current=n;unsigned round=0;
  while(current>1){
+  perf5::RoundProfile profile(current,round,io.prover());
   Timer timer(measurement.seconds[4]);std::vector<Fr>coeff(4,Fr(0));
   if(io.prover()){
    perf5::Scope polynomial_time(perf5::Polynomial);

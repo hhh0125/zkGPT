@@ -2,9 +2,48 @@
 #include "paper_r7_perf6_options.hpp"
 #include "paper_r7_native_workers.hpp"
 #include "paper_r7_opt2_metrics.hpp"
+#include "paper_r7_perf4_profile.hpp"
+#include <mcl/window_method.hpp>
+#include <optional>
+#include <string_view>
 #include <set>
 namespace zkgpt::r7::crypto {
+namespace {
+bool optimizedFixedBase(){
+ static const bool optimized=[]{
+  const auto* value=std::getenv("ZKGPT_SIGMA_FIXED_BASE");
+  const std::string_view mode=value?value:"baseline";
+  need(mode=="baseline" || mode=="optimized","invalid ZKGPT_SIGMA_FIXED_BASE");
+  return mode=="optimized";
+ }();
+ return optimized;
+}
+
+struct VerifierFixedBases {
+ static constexpr unsigned window=4;
+ mcl::fp::WindowMethod<G1> scalar, hiding;
+ explicit VerifierFixedBases(const Parameters& params)
+  :scalar(params.scalar,Fr::getBitSize(),window),hiding(params.hiding,Fr::getBitSize(),window){}
+};
+
+const VerifierFixedBases& verifierFixedBases(const Parameters& params){
+ static const VerifierFixedBases bases(params);
+ return bases;
+}
+}
+
 void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
+ const bool fixed_base=optimizedFixedBase() && !io.prover();
+ const bool profile=std::getenv("ZKGPT_PERF4_PROFILE")!=nullptr;
+ std::optional<perf4::Scope> scope, part;
+ const auto count=s.handles.size();
+ if(profile){
+  scope.emplace(io.prover()?"Sigma/total/P":"Sigma/total/V",s.role,count);
+  part.emplace("Sigma/statement",s.role,count);
+  std::cerr<<"SIGMA_COUNTS {\"role\":"<<std::quoted(s.role)<<",\"handles\":"<<count
+   <<",\"linear\":"<<s.linear.size()<<",\"products\":"<<s.products.size()
+   <<",\"fixed_base_representation_equations\":"<<(fixed_base?count+2*s.products.size():0)<<"}\n";
+ }
  need(!s.handles.empty() && s.handles.size()<=64 && s.linear.size()<=32 && s.products.size()<=4,"R7 Sigma relation bound");
  bool effective=!s.products.empty();
  for(const auto&line:s.linear){need(line.size()==s.handles.size(),"R7 linear relation dimension");for(const auto&a:line)effective=effective || !a.isZero();}
@@ -14,6 +53,7 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
  statement.number(s.linear.size());for(auto&line:s.linear)for(auto&a:line)statement.scalar(a);
  statement.number(s.products.size());for(auto&p:s.products)for(auto index:p){need(index<s.handles.size(),"R7 product handle index");statement.number(index);}
  bindPublic(io,s.role+"/statement",statement.b);
+ if(profile){part.reset();part.emplace("Sigma/first-commitments",s.role,count);}
  if(io.prover())need(w && rng && w->size()==s.handles.size(),"R7 Sigma witness shape");
  std::vector<std::array<Fr,2>> masks;std::vector<std::array<Fr,5>> mulmasks;Writer first;
  if(perf6::messages){masks.reserve(io.prover()?s.handles.size():0);mulmasks.reserve(io.prover()?s.products.size():0);}
@@ -66,11 +106,13 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
   for(std::size_t i=0;i<s.products.size();++i)M.push_back({read.point(),read.point(),read.point()});
   read.end();
  }
+ if(profile){part.reset();part.emplace("Sigma/linear-and-challenges",s.role,s.linear.size());}
  std::vector<Fr>weights;if(perf6::messages)weights.reserve(s.linear.size());for(std::size_t i=0;i<s.linear.size();++i)weights.push_back(io.coin(s.role+"/rho/"+std::to_string(i)));
  G1 residual;residual.clear();Fr blind=0;
  for(std::size_t i=0;i<s.linear.size();++i)for(std::size_t j=0;j<s.handles.size();++j){auto a=weights[i]*s.linear[i][j];if(io.prover())blind+=w->at(j).blind*a;else residual+=s.handles[j].point*a;}
  Fr mask=0;Writer compressed;if(io.prover()){mask=rng->scalar();compressed.point(parameters(1).hiding*mask);}
  bytes=io.message(s.role+"/linear-mask-B",compressed.b);G1 B;if(!io.prover()){Reader rb{bytes};B=rb.point();rb.end();}auto c=io.coin(s.role+"/shared-c");
+ if(profile){part.reset();part.emplace("Sigma/responses",s.role,count);}
  Writer response;if(io.prover()){
   for(std::size_t i=0;i<s.handles.size();++i){response.scalar(masks[i][0]+c*w->at(i).value);response.scalar(masks[i][1]+c*w->at(i).blind);}
   response.scalar(mask+c*blind);
@@ -78,8 +120,17 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
  }
  bytes=io.message(s.role+"/responses",response.b);
  if(io.prover())return;
+ if(profile){part.reset();part.emplace("Sigma/representation-equations",s.role,count);}
  Reader rr{bytes};
  const auto params=parameters(1);
+ const VerifierFixedBases* fixed=nullptr;
+ if(fixed_base){
+  if(profile) {
+   perf4::Scope lookup("Sigma/fixed-base-table-lookup",s.role,2);
+   fixed=&verifierFixedBases(params);
+  } else fixed=&verifierFixedBases(params);
+ }
+ const Fr negative_challenge=-c;
  auto evaluate=[](G1 (&bases)[3],const Fr (&scalars)[3]){
   auto& counters=metrics();
   ++counters.msm_calls;counters.msm_terms+=3;
@@ -88,15 +139,25 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
   G1 out;G1::mulVec(out,bases,scalars,3);return out;
  };
  auto representation=[&](const G1&commitment,const G1&mask,const Fr&value,const Fr&blind){
+  if(fixed){
+   // Both response scalars are public here. Variable indexing is kept out
+   // of the prover path, including all first-message mask commitments.
+   G1 q_part,h_part;
+   fixed->scalar.mul(q_part,value);
+   fixed->hiding.mul(h_part,blind);
+   return q_part+h_part+commitment*negative_challenge==mask;
+  }
   G1 bases[]{params.scalar,params.hiding,commitment};
-  const Fr scalars[]{value,blind,-c};
+  const Fr scalars[]{value,blind,negative_challenge};
   return evaluate(bases,scalars)==mask;
  };
  for(std::size_t i=0;i<s.handles.size();++i){
   const auto x=rr.scalar(),r=rr.scalar();
   need(representation(s.handles[i].point,A[i],x,r),"R7 Sigma representation equation failed");
  }
+ if(profile){part.reset();part.emplace("Sigma/linear-equation",s.role,s.linear.size());}
  auto z=rr.scalar();need(params.hiding*z==B+residual*c,"R7 Sigma compressed linear relation failed");
+ if(profile){part.reset();part.emplace("Sigma/product-equations",s.role,s.products.size());}
  for(std::size_t i=0;i<s.products.size();++i){
   auto idx=s.products[i];std::array<Fr,5>v;for(auto&x:v)x=rr.scalar();
   const auto&left=s.handles[idx[0]].point;

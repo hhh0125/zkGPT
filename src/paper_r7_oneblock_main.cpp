@@ -115,6 +115,9 @@ class Tracked final:public IO,public EvidenceSink {
   if(attack_=="truncated" && label=="oneblock/model/register/0/responses"){b.pop_back();changed_=true;}
   if(attack_=="missing-constraint" && label.find("Oneblock/GKR/")!=std::string::npos){close(1);throw std::runtime_error("Oneblock deliberate missing constraint");}
  }auto result=base_.message(label,b);return prover()?v:result;}
+ bool bindOpeningStatement(const std::string&label,const Bytes&bytes)override{
+  last_=label;return base_.bindOpeningStatement(label,bytes);
+ }
  Fr coin(const std::string&s)override{last_="coin/"+s;return base_.coin(s);}
  void checkedRelation(const std::string&id)override{if(prover())return;need(expected_.count(id),("Oneblock unknown coverage evidence ID: "+id).c_str());done_.insert(id);evidence_[id]={frames_(),last_};}
  void authenticationComplete(){authenticated_=true;}
@@ -261,7 +264,11 @@ instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::sin
 #else
  masked::singleEnabled()?"OneblockAllMasked":"OneblockNativeMasked",
 #endif
- argv[3],std::move(generatorId),instance.b};
+ argv[3],std::move(generatorId),instance.b
+#ifdef R7_FS_FULL12
+ ,fs::configuredPublicBinding()
+#endif
+ };
 #ifdef R7_COMPLETE_VERIFIER
  fs::FsVerifierIO pipe(argv[2],fsBinding);
 #else

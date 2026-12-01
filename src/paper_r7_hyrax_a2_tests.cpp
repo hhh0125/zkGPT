@@ -2,6 +2,7 @@
 #include "paper_r7_fs_io.hpp"
 #include "paper_r7_lasso_masked.hpp"
 #include "paper_r7_native_masked.hpp"
+#include "paper_r7_stage2_opening.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -373,10 +374,92 @@ void fsCase(bool a2, const Fixture& fixture, unsigned warm_runs, char side,
 
 }
 
+namespace {
+void publicBindingTransportTest() {
+ const auto dir = std::filesystem::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp");
+ const auto path = dir / ("r7-public-binding-" + std::to_string(::getpid()));
+ const Bytes public_data(4096, 0x23);
+ for (const auto mode : {fs::PublicBinding::Full, fs::PublicBinding::Virtual, fs::PublicBinding::Digest}) {
+  const fs::Binding binding{"Unit", "public-transport", std::string(64, 'a'), Bytes{1}, mode};
+  const auto proof = path.string() + "-" + std::to_string(static_cast<unsigned>(mode));
+  Fr challenge;
+  {
+   fs::FsProverIO p(proof, binding);
+   const auto before = p.proofBytes();
+   stage2::ScopedIO scoped(p, "scope");
+   const bool transmitted = scoped.bindOpeningStatement("test/opening", public_data);
+   const auto written = p.proofBytes() - before;
+   need(written == (mode == fs::PublicBinding::Full ? 25 + std::string("scope/test/opening").size() + public_data.size() : 0),
+        "opening statement wire-size regression");
+   need(transmitted == (written > 0) && transmitted == (scoped.sent() > 0),
+        "opening statement scoped sending accounting");
+   challenge = p.coin("test/challenge");
+   p.finish();
+  }
+  {
+   fs::FsVerifierIO v(proof, binding);
+   stage2::ScopedIO scoped(v, "scope");
+   scoped.bindOpeningStatement("test/opening", public_data);
+   need(v.coin("test/challenge") == challenge, "opening statement challenge mismatch");
+   v.finish();
+  }
+  auto rejects = [](const auto& action) {
+   try { action(); } catch (const std::exception&) { return; }
+   throw std::runtime_error("inconsistent public binding accepted");
+  };
+  rejects([&] {
+   fs::FsVerifierIO v(proof, binding);
+   auto wrong = public_data;
+   wrong.back() ^= 1;
+   v.bindOpeningStatement("scope/test/opening", wrong);
+   v.coin("test/challenge");
+   v.finish();
+  });
+  for (const auto other : {fs::PublicBinding::Full, fs::PublicBinding::Virtual, fs::PublicBinding::Digest}) {
+   if (other == mode) continue;
+   auto wrong = binding;
+   wrong.public_binding = other;
+   rejects([&] { fs::FsVerifierIO v(proof, wrong); });
+  }
+  rejects([&] {
+   fs::FsVerifierIO v(proof, binding);
+   v.bindOpeningStatement("scope/test/opening", public_data);
+   v.bindOpeningStatement("scope/test/opening", public_data);
+  });
+  rejects([&] {
+   fs::FsVerifierIO v(proof, binding);
+   v.bindOpeningStatement("scope/wrong-opening", public_data);
+   v.coin("test/challenge");
+   v.finish();
+  });
+  auto checkEditedFile = [&](bool trailing) {
+   const auto edited = proof + (trailing ? ".trailing" : ".truncated");
+   std::filesystem::copy_file(proof, edited);
+   if (trailing) std::ofstream(edited, std::ios::binary | std::ios::app).put('!');
+   else std::filesystem::resize_file(edited, std::filesystem::file_size(edited) - 1);
+   rejects([&] {
+    fs::FsVerifierIO v(edited, binding);
+    v.bindOpeningStatement("scope/test/opening", public_data);
+    v.coin("test/challenge");
+    v.finish();
+   });
+   std::filesystem::remove(edited);
+  };
+  checkEditedFile(true);
+  checkEditedFile(false);
+  std::filesystem::remove(proof);
+ }
+}
+}
+
 int main(int argc, char** argv) {
  try {
   mcl::bn::initPairing(mcl::BN254);
   OSRandom rng;
+  if (argc == 2 && std::string(argv[1]) == "public-binding") {
+   publicBindingTransportTest();
+   return 0;
+  }
   if (argc == 4 && std::string(argv[1]) == "fixture") {
    Fixture fixture(std::stoul(argv[2]), rng);
    Writer w;
