@@ -22,4 +22,6 @@ class PublicCircuit final {
 };
 void writePlan(std::ostream&,const layeredCircuit&,const LLM&,const r2::ModelQueryPlan&);
 void writePlan(std::ostream&,const PublicCircuit&);
+// SHA-256 of writePlan's exact output with bounded temporary serialization.
+std::string nativePlanDigest(const PublicCircuit&,std::size_t workers);
 }

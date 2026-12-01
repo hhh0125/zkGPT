@@ -1,9 +1,31 @@
 #include "paper_r2_model_queries.hpp"
 #include "paper_r1_wire.hpp"
+#include "paper_r7_oneblock_plan.hpp"
+#include "paper_r2_r5b_trust.hpp"
 #include <iostream>
+#include <sstream>
 using namespace zkgpt;
-int main(){try{
- r1::init();WitnessRegistry r;r.setShape({32,1,12,64,768,3072});r.setR5BEngineeringCandidate(true);r.setR6Engineering(true);
+int main(int argc,char**argv){try{
+ r1::init();
+ if(argc==2 && std::string_view(argv[1])=="plan-digest"){
+  const auto artifacts=r7::buildR6PublicArtifacts(1);
+  std::ostringstream serialized;
+  r6::writePlan(serialized,*artifacts);
+  const auto bytes=serialized.str();
+  r1::require(bytes.size()>16384,"native plan fixture must span more than one hash buffer");
+  const auto expected=r5b::digestHex(r1::Bytes(bytes.begin(),bytes.end()));
+  for(const auto workers:{1u,4u})
+   r1::require(r6::nativePlanDigest(*artifacts,workers)==expected,"native plan digest differs from the serialized JSON");
+  const auto full=r7::oneblock::discover(*artifacts,true);
+  const auto omitted=r7::oneblock::discover(*artifacts,false);
+  r1::require(full.native_plan_sha256==expected && omitted.native_plan_sha256==r5b::digestHex({}),
+              "native plan Coverage digest or empty digest changed");
+  r1::require(r7::oneblock::identity(full)==r7::oneblock::identity(omitted),
+              "native plan report must not affect the Coverage binding identity");
+  std::cout<<"PASS identical native plan SHA-256 in serial and parallel"<<'\n';
+  return 0;
+ }
+ WitnessRegistry r;r.setShape({32,1,12,64,768,3072});r.setR5BEngineeringCandidate(true);r.setR6Engineering(true);
  r.addRange(WitnessKind::ROUNDING,"input",0,3,64,true);
  r.addRange(WitnessKind::ROUNDING,"next",3,2,64,true);
  r.addRange(WitnessKind::LAYER_NORM,"layer_norm_0_sigma",40,2,64,false);
