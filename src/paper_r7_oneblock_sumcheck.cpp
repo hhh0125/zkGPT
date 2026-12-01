@@ -95,11 +95,11 @@ static Reduction expressionSumcheckImpl(IO&io,std::size_t n,const Hidden&initial
  perf5::Scope endpoint_scope(perf5::Endpoint);perf5::Scope b2_time(perf5::B2Message,b2);std::vector<Hidden>ends;for(std::size_t k=0;k<e.factor_count;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(n==1?factors[k](0):folded[k][0]):Fr(0),rng));endpoint(io,previous,ends,e,rng,role+"/terminal");return {initial,ends,point};
 }
 Reduction expressionSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,const Expression&e,Random*rng,const std::string&role){return expressionSumcheckImpl(io,n,initial,factors,e,rng,role,false);}
-Reduction productSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductInputs*inputs,bool){
+Reduction productSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductInputs*inputs,bool,const std::vector<Fr>* public_equality_point){
  if(inputs)need(io.prover() && n && n<=(1u<<24) && inputs->equality.size()==n && inputs->children.size()==2*n,"Product native input binding");
  perf5::Scope independent_time(perf5::IndependentProduct);
  if(auto*c=perf5::context)c->independent_calls+=io.prover();
- if(masked::singleEnabled())return masked::single(io,n,initial,factors,rng,role,inputs,true);
+ if(masked::singleEnabled())return masked::single(io,n,initial,factors,rng,role,inputs,true,public_equality_point);
  return expressionSumcheckImpl(io,n,initial,factors,Expression{3,{{Fr(1),{0,1,2}}}},rng,role,true,inputs);
 }
 static std::array<Reduction,2> batchedProductSumcheckImpl(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const std::array<ProductInputs,2>*inputs,const std::vector<Fr>*equality_point){

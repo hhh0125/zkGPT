@@ -33,7 +33,8 @@ std::vector<Fr>expressionPolynomial(const Expression&,std::size_t,const std::vec
 std::vector<Fr>productPolynomial(std::size_t,const std::vector<Value>&,const std::vector<std::vector<Fr>>&,bool first);
 }
 Reduction expressionSumcheck(IO&,std::size_t,const Hidden&,const std::vector<Value>&,const Expression&,Random*,const std::string&);
-Reduction productSumcheck(IO&,std::size_t,const Hidden&,const std::vector<Value>&,Random*,const std::string&,const ProductInputs* =nullptr,bool allow_specialized=true);
+Reduction productSumcheck(IO&,std::size_t,const Hidden&,const std::vector<Value>&,Random*,const std::string&,const ProductInputs* =nullptr,bool allow_specialized=true,
+ const std::vector<Fr>* public_equality_point=nullptr);
 // Two cubic claims aggregated with fresh transcript weights per layer, fixed
 // across all inner rounds; independent endpoints, common equality and challenge
 // point. factors=[equality,left0,right0,left1,right1], prover only.

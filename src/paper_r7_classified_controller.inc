@@ -104,7 +104,16 @@
  for(auto&source:ctx.plan.sources){auto id="r7/"+source.spec.role;need(objects.insert(id).second,"classified repeated source");sources.push_back(pcs.view(id,true));}
  });
  VectorFactory factory=[&](IO&live,std::string id,std::size_t,std::size_t,Value){need(&live==&io && objects.insert(id).second,"classified duplicate/foreign prepared view");return pcs.view(id);};
- timed("native-Range-Exp-Lasso-Memory-Product",[&]{for(auto&r:ctx.plan.ranges)hiddenRange(io,sources.at(r.child),r.bits,factory,rng,"r7/"+r.id,true);for(auto&e:ctx.plan.exps)hiddenExp(io,sources.at(e.index_child),sources.at(e.value_child),e.profile,factory,rng,"r7/"+e.id,true);});
+ timed("native-Range-Exp-Lasso-Memory-Product",[&]{
+  perf4::Scope breakdown("Lasso/stage","Lasso",0);
+  const auto batch_capacity=isP?0:configuredSigmaBatchCapacity();
+  if(batch_capacity)pipe.beginSigmaBatchPhase(batch_capacity);
+  for(auto& r:ctx.plan.ranges)
+   hiddenRange(io,sources.at(r.child),r.bits,factory,rng,"r7/"+r.id,true);
+  for(auto& e:ctx.plan.exps)
+   hiddenExp(io,sources.at(e.index_child),sources.at(e.value_child),e.profile,factory,rng,"r7/"+e.id,true);
+  if(batch_capacity){pipe.finishSigmaBatchPhase();io.finishSigmaBatchEvidence();}
+ });
  timed("register-native-GKR-terminal-claims",[&]{
  for(std::size_t i=0;i<pending.terminals.size();++i){
   const auto&t=pending.terminals[i];

@@ -23,6 +23,36 @@ struct Timer {
 void linear(IO&io,const std::vector<Hidden>&w,const std::vector<Fr>&a,Random*rng,const std::string&role){
  Relations rel;rel.role=role;for(auto&h:w)rel.handles.push_back(h.handle);rel.linear={a};sigma(io,rel,io.prover()?&w:nullptr,rng);
 }
+void bindEqualityPoint(Writer& statement,const std::vector<Fr>& point){
+ statement.number(point.size());
+ for(const auto& coordinate:point)statement.scalar(coordinate);
+}
+
+// The first endpoint is public. The children remain independently committed
+// even when its value is zero, so carry and leaf authentication retain them.
+void publicEqualityTerminal(IO& io,const Hidden& previous,const std::vector<Hidden>& endpoints,
+                            std::vector<Fr> coefficients,Random* rng,const std::string& role){
+ Relations terminal;
+ terminal.role=role;
+ const auto instances=coefficients.size();
+ std::vector<Hidden> witnesses(endpoints.begin()+1,endpoints.end());
+ for(std::size_t i=0;i<instances;++i){
+  const auto left=2*i;
+  const auto right=left+1;
+  const auto product=witnesses.size();
+  const auto value=io.prover()?witnesses[left].value*witnesses[right].value:Fr(0);
+  witnesses.push_back(exchangeHidden(io,role+"/product/"+std::to_string(i),value,rng));
+  terminal.products.push_back({left,right,product});
+  coefficients[i]*=endpoints.front().value;
+ }
+ witnesses.push_back(previous);
+ coefficients.insert(coefficients.begin(),2*instances,Fr(0));
+ coefficients.push_back(Fr(-1));
+ terminal.linear.push_back(std::move(coefficients));
+ for(const auto& witness:witnesses)terminal.handles.push_back(witness.handle);
+ sigma(io,terminal,io.prover()?&witnesses:nullptr,rng);
+}
+
 struct Mask {
  unsigned m;std::size_t padded=1;std::vector<Fr>a;Fr blind=0,rho=0,claim=0;G1 commitment;Hidden sum;
  std::string role;Measure&measurement;Fr known_prefix=0,future_sum=0;
@@ -39,7 +69,7 @@ struct Mask {
   {Timer timer(measure.seconds[1]);perf5::Scope commit(perf5::MaskCommitment);Writer w;if(io.prover()){commitment=hyrax_a3::vectorCommit(a,blind);w.point(commitment);}auto bytes=io.message(role+"/mask-vector",w.b);Reader r{bytes};commitment=r.point();r.end();sum=exchangeHidden(io,role+"/sum",io.prover()?r1::dot(a,t):Fr(0),rng);}
   {Timer timer(measure.seconds[2]);perf5::Scope opening(perf5::MaskSumOpening);open(io,sum,t,rng,role+"/sum-opening");}
   rho=io.coin(role+"/rho");need(!rho.isZero(),"Lasso mask rho must be nonzero");
-  {Timer timer(measure.seconds[3]);Writer w;if(io.prover())w.scalar(initial.value+rho*sum.value);auto bytes=io.message(role+"/initial-claim",w.b);Reader r{bytes};claim=r.scalar();r.end();
+  {Timer timer(measure.seconds[3]);perf4::Scope boundary("Lasso/initial-boundary",role,padded);Writer w;if(io.prover())w.scalar(initial.value+rho*sum.value);auto bytes=io.message(role+"/initial-claim",w.b);Reader r{bytes};claim=r.scalar();r.end();
    linear(io,{initial,sum,publicHidden(io,role+"/public-initial",claim)},{Fr(1),rho,Fr(-1)},rng,role+"/initial-boundary");
   }
  }
@@ -96,10 +126,14 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  if(equality_point)need(equality_point->size()==r1::log2exact(n),"masked equality metadata");
  need(!io.prover() || (rng && factors.size()==5),"masked Product01 witness boundary");
  perf6::ScopedMessages messages(perf6::enabled("ZKGPT_PERF6_B2"));
- Measure measurement{{},role,io.prover()};Writer statement;statement.text("R7-LASSO-MASKED-PRODUCT01-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text("a0,ai1,ai2,ai3;zero-query-padding");statement.text(hyrax_a3::suite);
- for(auto&h:initial){need(h.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(h.handle));}bindPublic(io,role+"/statement",statement.b);
+ const bool public_equality=equality_point && publicEqualityEnabled();
+ Measure measurement{{},role,io.prover()};Writer statement;
+ statement.text(public_equality?"R7-LASSO-MASKED-PRODUCT01-PUBLIC-EQUALITY-v1":"R7-LASSO-MASKED-PRODUCT01-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text("a0,ai1,ai2,ai3;zero-query-padding");statement.text(hyrax_a3::suite);
+ for(auto&h:initial){need(h.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(h.handle));}
+ if(public_equality)bindEqualityPoint(statement,*equality_point);
+ bindPublic(io,role+"/statement",statement.b);
  std::vector<Fr>alpha{io.coin(role+"/batch-alpha/0"),io.coin(role+"/batch-alpha/1")};
- auto aggregate=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);bindPublic(io,role+"/aggregate-initial",encode(aggregate.handle));
+ auto aggregate=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);io.bindReconstructed(role+"/aggregate-initial",encode(aggregate.handle));
  Mask mask(io,r1::log2exact(n),aggregate,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(5);std::vector<Fr>point;Fr equality_prefix=1;std::size_t current=n;unsigned round=0;
  while(current>1){
@@ -119,7 +153,16 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  }
  auto previous=mask.endpoint(io,point,rng);
  Timer terminal_time(measurement.seconds[6]);perf5::Scope terminal_scope(perf5::Endpoint);
- std::vector<Hidden>ends;for(unsigned k=0;k<5;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(n==1?factors[k](0):k==0 && equality_point?equality_prefix:folded[k][0]):Fr(0),rng));
+ std::vector<Hidden> ends;
+ if(public_equality)ends.push_back(publicHidden(io,role+"/endpoint/0",r1::equality(*equality_point,point)));
+ for(unsigned k=public_equality?1:0;k<5;++k){
+  const auto value=io.prover()?(n==1?factors[k](0):k==0 && equality_point?equality_prefix:folded[k][0]):Fr(0);
+  ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),value,rng));
+ }
+ if(public_equality){
+  publicEqualityTerminal(io,previous,ends,alpha,rng,role+"/terminal");
+  return {Reduction{initial[0],{ends[0],ends[1],ends[2]},point},Reduction{initial[1],{ends[0],ends[3],ends[4]},point}};
+ }
  std::vector<Hidden>w=ends;
  for(unsigned b=0;b<2;++b)w.push_back(exchangeHidden(io,role+"/terminal/product/"+std::to_string(b),io.prover()?ends[1+2*b].value*ends[2+2*b].value:Fr(0),rng));
  for(unsigned b=0;b<2;++b)w.push_back(exchangeHidden(io,role+"/terminal/weighted-input/"+std::to_string(b),io.prover()?ends[0].value*w[5+b].value:Fr(0),rng));
@@ -127,10 +170,15 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  sigma(io,terminal,io.prover()?&w:nullptr,rng);
  return {Reduction{initial[0],{ends[0],ends[1],ends[2]},point},Reduction{initial[1],{ends[0],ends[3],ends[4]},point}};
 }
-Reduction single(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductInputs*inputs,bool){
+Reduction single(IO&io,std::size_t n,const Hidden&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductInputs*inputs,bool,const std::vector<Fr>* public_equality_point){
  need(n && n<=(1u<<24) && !(n&(n-1)),"masked Product2 domain");need(!io.prover() || (rng && factors.size()==3),"masked Product2 witness boundary");
  perf6::ScopedMessages messages(perf6::enabled("ZKGPT_PERF6_B2"));
- Measure measurement{{},role,io.prover()};Writer statement;statement.text("R7-LASSO-MASKED-PRODUCT2-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text(hyrax_a3::suite);need(initial.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(initial.handle));bindPublic(io,role+"/statement",statement.b);
+ const bool public_equality=public_equality_point && publicEqualityEnabled();
+ if(public_equality)need(public_equality_point->size()==r1::log2exact(n),"masked public Equality dimensions");
+ Measure measurement{{},role,io.prover()};Writer statement;
+ statement.text(public_equality?"R7-LASSO-MASKED-PRODUCT2-PUBLIC-EQUALITY-v1":"R7-LASSO-MASKED-PRODUCT2-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text(hyrax_a3::suite);need(initial.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(initial.handle));
+ if(public_equality)bindEqualityPoint(statement,*public_equality_point);
+ bindPublic(io,role+"/statement",statement.b);
  Mask mask(io,r1::log2exact(n),initial,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(3);std::vector<Fr>point;std::size_t current=n;unsigned round=0;
  while(current>1){
@@ -160,8 +208,15 @@ Reduction single(IO&io,std::size_t n,const Hidden&initial,const std::vector<Valu
  }
  auto previous=mask.endpoint(io,point,rng);
  Timer terminal_time(measurement.seconds[6]);perf5::Scope terminal_scope(perf5::Endpoint);
- std::vector<Hidden>ends;for(unsigned k=0;k<3;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(n==1?factors[k](0):folded[k][0]):Fr(0),rng));
- originalSingleTerminal(io,previous,ends,rng,role+"/terminal");return {initial,ends,point};
+ std::vector<Hidden> ends;
+ if(public_equality)ends.push_back(publicHidden(io,role+"/endpoint/0",r1::equality(*public_equality_point,point)));
+ for(unsigned k=public_equality?1:0;k<3;++k){
+  const auto value=io.prover()?(n==1?factors[k](0):folded[k][0]):Fr(0);
+  ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),value,rng));
+ }
+ if(public_equality)publicEqualityTerminal(io,previous,ends,{Fr(1)},rng,role+"/terminal");
+ else originalSingleTerminal(io,previous,ends,rng,role+"/terminal");
+ return {initial,ends,point};
 }
 
 }

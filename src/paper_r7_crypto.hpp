@@ -22,6 +22,7 @@ struct Metrics{std::uint64_t msm_calls=0,msm_terms=0,max_msm=0;};
 Metrics& metrics();
 G1 msm(const std::vector<G1>&,const std::vector<Fr>&);
 G1 msm(const G1*,const Fr*,std::size_t);
+G1 sigmaBatchMsm(const G1*,const Fr*,std::size_t);
 struct PCSpec{std::string suite=crypto::suite,role,layout="column-major-i+R*j";std::size_t actual=0,padded=0,rows=0,columns=0;static PCSpec make(const std::string&,std::size_t,std::size_t);};
 struct PC{PCSpec spec;std::vector<G1>rows;};
 struct PCSecret{PC public_pc;std::vector<Fr>values,blinds;};
@@ -39,6 +40,7 @@ G1 publicScalarCommit(const Fr&);
 Hidden combine(const std::string&session,const std::string&role,const std::vector<Hidden>&,const std::vector<Fr>&);
 std::string hex(const Digest&);
 // Only a live verifier-side implementation may generate coins. No receipt import.
+class SigmaBatchQueue;
 class IO{
  const std::shared_ptr<const void>transcript_owner_=std::make_shared<const int>(0);
  public:
@@ -47,6 +49,9 @@ class IO{
  // Bind a statement computed independently by both participants.
  // Returns true when the statement was transmitted as a message.
  virtual bool bindOpeningStatement(const std::string& label,const Bytes& bytes);
+ // Caller supplies bytes reconstructed from each side's existing public state.
+ virtual bool bindReconstructed(const std::string& label,const Bytes& bytes);
+ virtual SigmaBatchQueue* sigmaBatchQueue(){return nullptr;}
  virtual ~IO()=default;virtual bool prover()const=0;virtual std::string session()const=0;virtual Bytes message(const std::string&,const Bytes& = {})=0;virtual Fr coin(const std::string&)=0;virtual Digest prefix()const=0;};
 void bindPublic(IO&,const std::string&,const Bytes&);
 struct Query{std::vector<Fr>point;Handle evaluation;};

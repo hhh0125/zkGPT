@@ -32,7 +32,26 @@ struct Observed:IO,EvidenceSink {
 std::size_t masked_rounds=0,legacy_rounds=0,original_terminals=0;std::vector<std::string>coverage;
  Observed(IO&b,std::string a):base(b),attack(std::move(a)){}
  bool prover()const override{return base.prover();}std::string session()const override{return base.session();}Digest prefix()const override{return base.prefix();}
- Fr coin(const std::string&s)override{finishRecurrence();return base.coin(s);}
+ std::string equality_case;
+ std::shared_ptr<const void>transcriptOwner()const override{return base.transcriptOwner();}
+ SigmaBatchQueue* sigmaBatchQueue()override{return base.sigmaBatchQueue();}
+ bool bindReconstructed(const std::string& label,const Bytes& bytes)override{
+  if(fs::configuredVirtualRelations())return base.bindReconstructed(label,bytes);
+  return IO::bindReconstructed(label,bytes);
+ }
+ Fr coin(const std::string&s)override{
+  finishRecurrence();
+  auto challenge=base.coin(s);
+  if(!prover() && attack.rfind("coin:",0)==0 && s.find(attack.substr(5))!=std::string::npos){
+   hit=true;std::cerr<<"ATTACK_REACHED "<<s<<"\n";return challenge+Fr(1);
+  }
+  if(equality_case.rfind("equality-",0)==0){
+   if(s.find("/level/0/fold")!=std::string::npos)return Fr(0);
+   if(s.find("/level/1/sumcheck/masked/round/0/r")!=std::string::npos)
+    return Fr(equality_case=="equality-zero"?1:equality_case=="equality-one"?0:5);
+  }
+  return challenge;
+ }
  Bytes message(const std::string&s,const Bytes&b={})override{
   finishRecurrence();
   if(s.find("/recurrence/statement")!=std::string::npos)recurrence_start=std::chrono::steady_clock::now();
@@ -45,6 +64,34 @@ std::size_t masked_rounds=0,legacy_rounds=0,original_terminals=0;std::vector<std
    else{Reader r{sent};auto encoded=r1::encode(r.scalar()+Fr(1));std::copy(encoded.begin(),encoded.end(),sent.begin());}
   }
   auto out=base.message(s,sent);
+  if(!prover() && !hit){
+   const auto colon=attack.find(':');
+   const auto operation=attack.substr(0,colon);
+   if(colon!=std::string::npos && operation!="coin" && s.find(attack.substr(colon+1))!=std::string::npos){
+    auto shift=[&](std::size_t offset,const Fr& delta){
+     need(offset+32<=out.size(),"fixture response offset");
+     auto scalar=r1::decodeFr(Bytes(out.begin()+offset,out.begin()+offset+32));
+     auto changed=r1::encode(scalar+delta);
+     std::copy(changed.begin(),changed.end(),out.begin()+offset);
+    };
+    if(operation=="opposite"){shift(0,Fr(1));shift(64,Fr(-1));}
+    else if(operation=="product"){shift(out.size()-32,Fr(1));}
+    else if(operation=="x-blind"){shift(out.size()-128,Fr(1));}
+    else if(operation=="y-blind"){shift(out.size()-64,Fr(1));}
+    else if(operation=="linear"){
+     const unsigned products=s.find("/01/")!=std::string::npos?2:1;
+     shift(out.size()-32-160*products,Fr(1));
+    }
+    else if(operation=="equality-point"){shift(out.size()-32,Fr(1));}
+    else if(operation=="reorder"){std::swap_ranges(out.begin(),out.begin()+64,out.begin()+64);}
+    else if(operation=="duplicate"){auto copy=out;out.insert(out.end(),copy.begin(),copy.begin()+64);}
+    else if(operation=="missing"){out.resize(out.size()-32);}
+    else if(operation=="carry"){auto handle=decodeHandle(out);handle.point+=parameters(1).scalar;out=encode(handle);}
+    else return out;
+    hit=true;std::cerr<<"ATTACK_REACHED "<<s<<"\n";
+    return out;
+   }
+  }
   if(forged && s.find("/mask-vector")==std::string::npos)out=b;
   if(s.find("/terminal/")!=std::string::npos && s.find("/responses")!=std::string::npos && (s.find("/term/0/mul/")!=std::string::npos || s.find("/terminal/expression/")!=std::string::npos))++original_terminals;
   if(s.find("/masked/round/")!=std::string::npos && s.find("/coefficients")!=std::string::npos)++masked_rounds;
@@ -61,6 +108,29 @@ std::size_t masked_rounds=0,legacy_rounds=0,original_terminals=0;std::vector<std
  }
  void checkedRelation(const std::string&s)override{coverage.push_back(s);}
 };
+void batchLifecycleGuards(){
+ struct Verifier:NoMessages{
+  bool prover()const override{return false;}
+ } original, foreign;
+ SigmaBatchQueue queue(original,16);
+ auto expect=[&](const char* text,const auto& run){
+  try { run(); }
+  catch(const std::runtime_error& error){
+   need(std::string(error.what()).find(text)!=std::string::npos,
+        "fixture queue returned an unexpected error");
+   return;
+  }
+  need(false,"fixture queue unexpectedly completed");
+ };
+ expect("queue session or state mismatch",[&]{queue.submit(foreign,{});});
+ G1 identity;
+ identity.clear();
+ // One bad equation remains below capacity. Only phase exit checks it.
+ queue.submit(original,{{identity,identity,Fr(1),Fr(0),Fr(1)}});
+ expect("randomized representation batch failed",[&]{queue.finish(original);});
+ expect("queue session or state mismatch",[&]{queue.finish(original);});
+}
+
 struct Fixture {
  std::string fault;
  VectorOracle oracle(IO&io,std::string id,std::size_t actual,std::size_t n,Value value,Random*rng){
@@ -111,18 +181,27 @@ struct Fixture {
 int main(int argc,char**argv){
  try{
   if(argc==2 && std::string(argv[1])=="shape"){r1::init();shapeGuards();return 0;}
+  if(argc==2 && std::string(argv[1])=="batch-lifecycle"){r1::init();batchLifecycleGuards();return 0;}
   need(argc==8 || argc==9,"prove|verify batch|single|memory|range|exp sigma|01|all n actual proof fault [attack]");
   r1::init();std::string action=argv[1],kind=argv[2],mode=argv[3],path=argv[6],fault=argv[7],attack=argc==9?argv[8]:"";
   auto n=std::stoull(argv[4]),actual=std::stoull(argv[5]);need(n && !(n&(n-1)) && n<=(1u<<20) && actual && actual<=n,"fixture dimensions");
   need(mode=="sigma" || mode=="01" || mode=="all","explicit research mode");
   masked::ScopedMode select(mode=="all"?masked::Mode::AllProductsResearch:mode=="01"?masked::Mode::Product01Research:masked::Mode::Sigma);
   fs::Binding binding{"Unit","LASSO-MASKED-RESEARCH-v1/"+kind+"/"+mode,fs::generatorIdentity(),Bytes{}};
+  binding.lasso_public_equality=masked::publicEqualityEnabled();
+  binding.virtual_relations=fs::configuredVirtualRelations();
   Writer instance;instance.text(kind);instance.text(mode);instance.number(n,8);instance.number(actual,8);binding.public_instance=instance.b;
   Fixture fixture;fixture.fault=fault;
   OSRandom rng;std::unique_ptr<fs::FsIO>wire;
   auto started=std::chrono::steady_clock::now();
   if(action=="prove")wire=std::make_unique<fs::FsProverIO>(path,binding);else{need(action=="verify","unknown action");wire=std::make_unique<fs::FsVerifierIO>(path,binding);}
-  Observed io(*wire,attack);fixture.run(io,kind,n,actual,action=="prove"?&rng:nullptr);io.finishRecurrence();wire->finish();
+  const auto capacity=wire->prover()?0:configuredSigmaBatchCapacity();
+  if(capacity)wire->beginSigmaBatchPhase(capacity);
+  Observed io(*wire,attack);io.equality_case=fault;
+  fixture.run(io,kind,n,actual,action=="prove"?&rng:nullptr);
+  io.finishRecurrence();
+  if(capacity && fault!="skip-flush")wire->finishSigmaBatchPhase();
+  wire->finish();
   if(kind=="single" && fault=="legacy-terminal")need(io.original_terminals==3*r1::log2exact(n),"original single Product terminal protocol was replaced");
   const bool expected=mode=="all" || (mode=="01" && kind!="single");
   if(n>=4 && expected)need(io.masked_rounds>0,"masked Product rounds missing: legacy Sigma path executed");

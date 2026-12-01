@@ -12,8 +12,10 @@ class ScopedIO final:public IO {
  void accountSent(const std::string&,std::size_t);
  public:ScopedIO(IO&i,std::string scope,MaskLedger*ledger=nullptr):io_(i),scope_(std::move(scope)),ledger_(ledger){}
  std::shared_ptr<const void>transcriptOwner()const override{return io_.transcriptOwner();}
+ SigmaBatchQueue* sigmaBatchQueue()override{return io_.sigmaBatchQueue();}
  bool prover()const override{return io_.prover();}std::string session()const override{return io_.session();}Digest prefix()const override{return io_.prefix();}
  bool bindOpeningStatement(const std::string&,const Bytes&)override;
+ bool bindReconstructed(const std::string&,const Bytes&)override;
  Bytes message(const std::string&,const Bytes& = {})override;Fr coin(const std::string&label)override{return io_.coin(scope_+"/"+label);}
  std::uint64_t sent()const{return sent_;}
 };

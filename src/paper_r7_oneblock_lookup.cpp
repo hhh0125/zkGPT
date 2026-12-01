@@ -1,4 +1,5 @@
 #include "paper_r7_oneblock_lookup.hpp"
+#include "paper_r7_lasso_masked.hpp"
 #include "paper_r7_product_kernels.hpp"
 #include "paper_r7_perf4_profile.hpp"
 #include "paper_r7_perf5_profile.hpp"
@@ -10,6 +11,7 @@ namespace zkgpt::r7::oneblock {
 namespace {
 void evidence(IO&io,const std::string&id){if(!io.prover())checked(io,id);}
 Hidden exchange(IO&io,const std::string&role,const Fr&value,Random*rng){Hidden h;
+ perf4::Scope scope(io.prover()?"Lasso/hide-and-send":"Lasso/receive-and-decode",role,1);
  if(io.prover()){
   need(rng,"lookup entropy required");
   h=hide(io.session(),role,value,*rng);
@@ -32,7 +34,9 @@ Fr privateEntry(const VectorOracle& oracle,std::size_t i){
  return oracle.contiguous?oracle.contiguous[i]:oracle.value(i);
 }
 Hidden authenticateEvaluation(IO&io,const VectorOracle&v,const std::vector<Fr>&r,const Fr&value,Random*rng,const std::string&role){
- auto h=exchange(io,role,value,rng);v.open(io,{r,h.handle},io.prover()?&h:nullptr,rng,role+"/open");return h;
+ auto h=exchange(io,role,value,rng);
+ perf4::Scope scope("Lasso/source-opening-or-registration",role,v.padded);
+ v.open(io,{r,h.handle},io.prover()?&h:nullptr,rng,role+"/open");return h;
 }
 template<std::size_t N>
 std::array<Fr,N> evaluateLeaves(const std::array<const VectorOracle*,N>& oracles,const std::vector<Fr>& weights){
@@ -41,14 +45,17 @@ std::array<Fr,N> evaluateLeaves(const std::array<const VectorOracle*,N>& oracles
                                   detail::nativeWorkers());
 }
 Hidden evaluate(IO&io,const VectorOracle&v,const std::vector<Fr>&r,Random*rng,const std::string&role){
- Fr value=0;if(io.prover())value=evaluateLeaves<1>({&v},evaluateWeights(r))[0];
+ Fr value=0;if(io.prover()){
+  perf4::Scope scope("Lasso/source-evaluation",role,v.padded);
+  value=evaluateLeaves<1>({&v},evaluateWeights(r))[0];
+ }
  return authenticateEvaluation(io,v,r,value,rng,role);
 }
 Fr publicMLE(const Value&v,std::size_t n,const std::vector<Fr>&r){auto w=r1::weights(r);need(w.size()==n,"lookup public MLE dimension");Fr out=0;for(std::size_t i=0;i<n;++i)out+=v(i)*w[i];return out;}
 Fr active(std::size_t actual,const std::vector<Fr>&r){auto w=r1::weights(r);Fr out=0;for(std::size_t i=0;i<actual;++i)out+=w[i];return out;}
 std::size_t integer(const Fr&x,std::size_t bound){auto b=r1::encode(x);std::uint64_t k=0;for(unsigned j=0;j<8;++j)k|=std::uint64_t(b[j])<<(8*j);for(unsigned j=8;j<32;++j)need(!b[j],"lookup private integer overflow");need(k<bound,"lookup private integer outside table");return std::size_t(k);}
 Value privateValues(IO&io,const std::shared_ptr<std::vector<Fr>>&v){if(!io.prover() || !v)return {};return [v](std::size_t i){return v->at(i);};}
-void tail(IO&io,const VectorOracle&q,Random*rng,const std::string&role){if(q.actual==q.padded)return;auto r=point(io,q.padded,role+"/random");auto w=std::make_shared<std::vector<Fr>>(r1::weights(r));Value kernel=[w,actual=q.actual](std::size_t i){return i<actual?Fr(0):w->at(i);};auto zero=known(io,role+"/zero",Fr(0));std::vector<Value>f;if(io.prover())f={q.value,kernel};Expression expr{2,{{Fr(1),{0,1}}}};auto end=expressionSumcheck(io,q.padded,zero,f,expr,rng,role+"/sumcheck");need(end.endpoints.size()==2,"lookup tail endpoint count");q.open(io,{end.point,end.endpoints[0].handle},io.prover()?&end.endpoints[0]:nullptr,rng,role+"/source");constant(io,end.endpoints[1],publicMLE(kernel,q.padded,end.point),rng,role+"/kernel");}
+void tail(IO&io,const VectorOracle&q,Random*rng,const std::string&role){if(q.actual==q.padded)return;perf4::Scope scope("Lasso/padding",role,q.padded);auto r=point(io,q.padded,role+"/random");auto w=std::make_shared<std::vector<Fr>>(r1::weights(r));Value kernel=[w,actual=q.actual](std::size_t i){return i<actual?Fr(0):w->at(i);};auto zero=known(io,role+"/zero",Fr(0));std::vector<Value>f;if(io.prover())f={q.value,kernel};Expression expr{2,{{Fr(1),{0,1}}}};auto end=expressionSumcheck(io,q.padded,zero,f,expr,rng,role+"/sumcheck");need(end.endpoints.size()==2,"lookup tail endpoint count");q.open(io,{end.point,end.endpoints[0].handle},io.prover()?&end.endpoints[0]:nullptr,rng,role+"/source");constant(io,end.endpoints[1],publicMLE(kernel,q.padded,end.point),rng,role+"/kernel");}
 }
 void hiddenProduct(IO&io,std::size_t n,const Hidden&root,Value leaves,const LeafAuthenticator&auth,Random*rng,const std::string&role,const std::shared_ptr<std::vector<Fr>>&prepared_leaves,bool allow_specialized){
  perf6::ScopedMessages message_options(perf6::enabled("ZKGPT_PERF6_B2"));
@@ -74,9 +81,9 @@ void hiddenProduct(IO&io,std::size_t n,const Hidden&root,Value leaves,const Leaf
   if(contiguous){
    std::optional<ProductInputs>inputs;
    {perf5::Scope construct(perf5::InputsConstruct);perf5::Scope c2_time(perf5::C2Input);inputs.emplace(ProductInputs{*w,*tree.at(d-layer-1)});if(perf5::context)++perf5::context->input_constructions;}
-   end=productSumcheck(io,width,carry,f,rng,name+"/sumcheck",&*inputs,allow_specialized);
-  }else end=productSumcheck(io,width,carry,f,rng,name+"/sumcheck",nullptr,allow_specialized);
- {perf5::Scope t(perf5::Equality);constant(io,end.endpoints[0],r1::equality(row,end.point),rng,name+"/equality");}{perf5::Scope t(perf5::Carry);auto r=io.coin(name+"/fold");carry=combine(io.session(),name+"/carry",{end.endpoints[1],end.endpoints[2]},{Fr(1)-r,r});bindPublic(io,name+"/carry",encode(carry.handle));row=end.point;row.insert(row.begin(),r);}
+   end=productSumcheck(io,width,carry,f,rng,name+"/sumcheck",&*inputs,allow_specialized,&row);
+  }else end=productSumcheck(io,width,carry,f,rng,name+"/sumcheck",nullptr,allow_specialized,&row);
+ if(!(masked::singleEnabled() && masked::publicEqualityEnabled())){perf5::Scope t(perf5::Equality);constant(io,end.endpoints[0],r1::equality(row,end.point),rng,name+"/equality");}{perf5::Scope t(perf5::Carry);auto r=io.coin(name+"/fold");carry=combine(io.session(),name+"/carry",{end.endpoints[1],end.endpoints[2]},{Fr(1)-r,r});io.bindReconstructed(name+"/carry",encode(carry.handle));row=end.point;row.insert(row.begin(),r);}
   if(io.prover()){perf5::Scope t(perf5::TreeFree);f.clear();tree.at(d-layer-1).reset();}
  }
  {perf5::Scope t(perf5::LeafAuthentication);auth(io,{row,carry.handle},io.prover()?&carry:nullptr,rng,role+"/leaf");}
@@ -141,8 +148,8 @@ void hiddenBatchedProduct(IO&io,std::size_t n,const std::array<Hidden,2>&roots,c
    }
    end=detail::batchedProductSumcheckContiguous(io,width,carry,f,rng,name+"/sumcheck",*inputs,&row);
   }else end=batchedProductSumcheck(io,width,carry,f,rng,name+"/sumcheck",&row);
-  {perf5::Scope t(perf5::Equality);constant(io,end[0].endpoints[0],r1::equality(row,end[0].point),rng,name+"/equality");}
-  {perf5::Scope t(perf5::Carry);auto r=io.coin(name+"/fold");for(unsigned b=0;b<2;++b){auto label=name+"/instance/"+std::to_string(b)+"/carry";carry[b]=combine(io.session(),label,{end[b].endpoints[1],end[b].endpoints[2]},{Fr(1)-r,r});bindPublic(io,label,encode(carry[b].handle));}row=end[0].point;row.insert(row.begin(),r);}
+  if(!(masked::batchEnabled() && masked::publicEqualityEnabled())){perf5::Scope t(perf5::Equality);constant(io,end[0].endpoints[0],r1::equality(row,end[0].point),rng,name+"/equality");}
+  {perf5::Scope t(perf5::Carry);auto r=io.coin(name+"/fold");for(unsigned b=0;b<2;++b){auto label=name+"/instance/"+std::to_string(b)+"/carry";carry[b]=combine(io.session(),label,{end[b].endpoints[1],end[b].endpoints[2]},{Fr(1)-r,r});io.bindReconstructed(label,encode(carry[b].handle));}row=end[0].point;row.insert(row.begin(),r);}
   if(io.prover()){perf5::Scope t(perf5::TreeFree);f.clear();for(auto&t:tree)t.at(d-layer-1).reset();}
  }
  {perf5::Scope t(perf5::LeafAuthentication);auth(io,row,carry,rng,batch+"/leaf");}
@@ -150,7 +157,7 @@ void hiddenBatchedProduct(IO&io,std::size_t n,const std::array<Hidden,2>&roots,c
 }
 void hiddenMemory(IO&io,const VectorOracle&a,const VectorOracle&v,const std::vector<Fr>&table,const VectorFactory&factory,Random*rng,const std::string&role,bool prepared){
  perf4::Scope native_scope("Native/Memory",role,a.padded);
- pairShape(a,v);need(!table.empty() && table.size()<=(1u<<20) && !(table.size()&(table.size()-1)),"lookup complete table size");Writer identity;identity.text("R7-HIDDEN-LASSO-v1");identity.text(a.id);identity.text(v.id);identity.number(a.actual,8);identity.number(a.padded,8);identity.number(table.size(),8);r1::Fs tableIdentity("R7-HIDDEN-LASSO-COMPLETE-TABLE-v1");tableIdentity.integer("count",table.size());for(auto&x:table)tableIdentity.scalar("value",x);auto tableDigest=tableIdentity.digest();identity.raw(Bytes(tableDigest.begin(),tableDigest.end()));bindPublic(io,role+"/identity",identity.b);
+ pairShape(a,v);need(!table.empty() && table.size()<=(1u<<20) && !(table.size()&(table.size()-1)),"lookup complete table size");{perf4::Scope scope("Lasso/table-identity",role,table.size());Writer identity;identity.text("R7-HIDDEN-LASSO-v1");identity.text(a.id);identity.text(v.id);identity.number(a.actual,8);identity.number(a.padded,8);identity.number(table.size(),8);r1::Fs tableIdentity("R7-HIDDEN-LASSO-COMPLETE-TABLE-v1");tableIdentity.integer("count",table.size());for(auto&x:table)tableIdentity.scalar("value",x);auto tableDigest=tableIdentity.digest();identity.raw(Bytes(tableDigest.begin(),tableDigest.end()));bindPublic(io,role+"/identity",identity.b);}
  std::shared_ptr<std::vector<Fr>>readValues,finalValues;if(io.prover() && !prepared){readValues=std::make_shared<std::vector<Fr>>(a.padded);finalValues=std::make_shared<std::vector<Fr>>(table.size());std::vector<std::size_t>counts(table.size(),0);for(std::size_t i=0;i<a.padded;++i){auto j=integer(a.value(i),table.size());readValues->at(i)=Fr(counts[j]++);}for(std::size_t j=0;j<table.size();++j)finalValues->at(j)=Fr(counts[j]);}
  auto read=factory(io,role+"/read",a.padded,a.padded,privateValues(io,readValues));auto final=factory(io,role+"/final",table.size(),table.size(),privateValues(io,finalValues));readValues.reset();finalValues.reset();
  auto g=io.coin(role+"/gamma"),tau=io.coin(role+"/tau");Fr g2;{perf4::Scope setup("Native/Fingerprint-setup",role,1);g2=g*g;}
@@ -228,6 +235,7 @@ void hiddenMemory(IO&io,const VectorOracle&a,const VectorOracle&v,const std::vec
 void hiddenRange(IO&io,const VectorOracle&q,unsigned bits,const VectorFactory&factory,Random*rng,const std::string&role,bool prepared){
  perf4::Scope native_scope("Native/Range",role,q.padded);
  shape(q);need(bits>=1 && bits<=126,"lookup Range bits");Writer statement;statement.text("R7-HIDDEN-RANGE-9BIT-v1");statement.text(q.id);statement.number(bits);statement.number(q.actual,8);statement.number(q.padded,8);bindPublic(io,role+"/statement",statement.b);unsigned count=(bits+8)/9;std::vector<VectorOracle>digits;
+ {perf4::Scope scope("Lasso/lookup-helpers",role,q.padded);
  std::shared_ptr<std::vector<std::uint16_t>> values;
  if(io.prover() && !prepared){
   values=std::make_shared<std::vector<std::uint16_t>>(q.padded*count);
@@ -244,9 +252,10 @@ void hiddenRange(IO&io,const VectorOracle&q,unsigned bits,const VectorFactory&fa
   Value read;if(values)read=[values,start=h*q.padded](std::size_t i){return Fr(values->at(start+i));};
   digits.push_back(factory(io,role+"/digit/"+std::to_string(h),q.actual,q.padded,std::move(read)));
  }
- values.reset();
- auto r=point(io,q.padded,role+"/row");std::vector<Hidden>opened{evaluate(io,q,r,rng,role+"/query")};std::vector<Fr>coeff{Fr(-1)};Fr scale=1;for(unsigned h=0;h<count;++h){opened.push_back(evaluate(io,digits[h],r,rng,role+"/digit-evaluation/"+std::to_string(h)));coeff.push_back(scale);scale*=Fr(512);}linear(io,role+"/reconstruction",opened,coeff,rng);evidence(io,role+"/reconstruction");for(unsigned h=0;h<count;++h)evidence(io,role+"/digit/"+std::to_string(h)+"/opening");
- for(unsigned h=0;h<count;++h){std::vector<Fr>table(std::size_t(1)<<std::min(9u,bits-9*h),Fr(0));for(std::size_t j=0;j<table.size();++j)table[j]=Fr(j);hiddenMemory(io,digits[h],digits[h],table,factory,rng,role+"/memory/"+std::to_string(h),prepared);}tail(io,q,rng,role+"/zero-tail");evidence(io,role+"/zero-tail"); // Includes a verifier-known empty tail when actual==padded.
+ values.reset();}
+ {perf4::Scope scope("Lasso/range-reconstruction",role,q.padded);
+ auto r=point(io,q.padded,role+"/row");std::vector<Hidden>opened{evaluate(io,q,r,rng,role+"/query")};std::vector<Fr>coeff{Fr(-1)};Fr scale=1;for(unsigned h=0;h<count;++h){opened.push_back(evaluate(io,digits[h],r,rng,role+"/digit-evaluation/"+std::to_string(h)));coeff.push_back(scale);scale*=Fr(512);}linear(io,role+"/reconstruction",opened,coeff,rng);evidence(io,role+"/reconstruction");for(unsigned h=0;h<count;++h)evidence(io,role+"/digit/"+std::to_string(h)+"/opening");}
+ for(unsigned h=0;h<count;++h){std::vector<Fr>table;{perf4::Scope scope("Lasso/range-table",role,std::size_t(1)<<std::min(9u,bits-9*h));table.resize(std::size_t(1)<<std::min(9u,bits-9*h));for(std::size_t j=0;j<table.size();++j)table[j]=Fr(j);}hiddenMemory(io,digits[h],digits[h],table,factory,rng,role+"/memory/"+std::to_string(h),prepared);}tail(io,q,rng,role+"/zero-tail");evidence(io,role+"/zero-tail"); // Includes a verifier-known empty tail when actual==padded.
 }
 void hiddenRangeBinding(IO&io,const VectorOracle&source,const VectorOracle&encoded,unsigned bits,bool sign,Random*rng,const std::string&role){pairShape(source,encoded);need(bits>=1 && bits<=126,"lookup binding bitwidth");Writer identity;identity.text(source.id);identity.text(encoded.id);identity.number(bits);identity.number(sign);bindPublic(io,role+"/identity",identity.b);auto r=point(io,source.padded,role+"/point");auto s=evaluate(io,source,r,rng,role+"/source"),q=evaluate(io,encoded,r,rng,role+"/encoded");Fr bias=sign?Fr(1):Fr(0);if(sign)for(unsigned i=1;i<bits;++i)bias*=Fr(2);auto b=known(io,role+"/bias",bias*active(source.actual,r));linear(io,role+"/relation",{q,s,b},{Fr(1),Fr(-1),Fr(-1)},rng);}
 void hiddenExp(IO&io,const VectorOracle&index,const VectorOracle&value,r1::ExpProfile profile,const VectorFactory&factory,Random*rng,const std::string&role,bool prepared){
@@ -254,7 +263,7 @@ void hiddenExp(IO&io,const VectorOracle&index,const VectorOracle&value,r1::ExpPr
  pairShape(index,value);need(profile==r1::ExpProfile::LegacyClampOne || profile==r1::ExpProfile::Unclamped,"lookup Exp profile");Writer statement;statement.text("R7-HIDDEN-EXP-u32-St2^-9-Se2^-20-v1");statement.text(index.id);statement.text(value.id);statement.number(unsigned(profile));auto digest=r1::expTableDigest(profile);statement.raw(Bytes(digest.begin(),digest.end()));bindPublic(io,role+"/statement",statement.b);
  constexpr std::uint32_t K=8191,Scale=1048576;std::array<VectorOracle,4>helper;const std::array<std::string,4>names{"x","selector","delta","native-E"};for(unsigned k=0;k<4;++k){std::shared_ptr<std::vector<Fr>>values;if(io.prover() && !prepared){values=std::make_shared<std::vector<Fr>>(index.padded,Fr(0));for(std::size_t i=0;i<index.padded;++i){if(i>=index.actual){if(k==3)values->at(i)=value.value(i)+Fr(Scale);continue;}auto raw=integer(index.value(i),std::uint64_t(1)<<32);values->at(i)=k==0?Fr(std::min<std::size_t>(raw,K)):k==1?Fr(raw<K?1:0):k==2?Fr(raw<K?K-1-raw:raw-K):value.value(i);}}helper[k]=factory(io,role+"/"+names[k],index.actual,index.padded,privateValues(io,values));}
  hiddenRange(io,index,32,factory,rng,role+"/range/t",prepared);for(unsigned k=0;k<3;++k)hiddenRange(io,helper[k],std::array<unsigned,3>{13,1,32}[k],factory,rng,role+"/range/"+names[k],prepared);
- for(unsigned kind=0;kind<2;++kind){auto name=role+"/branch/"+std::to_string(kind);auto row=point(io,index.padded,name+"/row");auto w=std::make_shared<std::vector<Fr>>(r1::weights(row));Value eq=[w](std::size_t i){return w->at(i);},mask=[actual=index.actual](std::size_t i){return Fr(i<actual?1:0);};std::vector<Value>f;if(io.prover())f={eq,helper[kind==0?0:2].value,helper[1].value,index.value,mask};Expression expr;expr.factor_count=5;
+ for(unsigned kind=0;kind<2;++kind){auto name=role+"/branch/"+std::to_string(kind);perf4::Scope scope("Lasso/exp-branch",name,index.padded);auto row=point(io,index.padded,name+"/row");auto w=std::make_shared<std::vector<Fr>>(r1::weights(row));Value eq=[w](std::size_t i){return w->at(i);},mask=[actual=index.actual](std::size_t i){return Fr(i<actual?1:0);};std::vector<Value>f;if(io.prover())f={eq,helper[kind==0?0:2].value,helper[1].value,index.value,mask};Expression expr;expr.factor_count=5;
   if(kind==0)expr.terms={{Fr(1),{0,1}},{Fr(-1),{0,2,3}},{Fr(-std::int64_t(K)),{0,4}},{Fr(K),{0,2}}};else expr.terms={{Fr(1),{0,1}},{Fr(2),{0,2,3}},{Fr(-1),{0,4,3}},{Fr(K),{0,4}},{Fr(-std::int64_t(2*K-1)),{0,2}}};
   auto zero=known(io,name+"/zero",Fr(0));auto end=expressionSumcheck(io,index.padded,zero,f,expr,rng,name+"/sumcheck");need(end.endpoints.size()==5,"lookup Exp branch endpoint count");constant(io,end.endpoints[0],r1::equality(row,end.point),rng,name+"/eq");constant(io,end.endpoints[4],active(index.actual,end.point),rng,name+"/mask");helper[kind==0?0:2].open(io,{end.point,end.endpoints[1].handle},io.prover()?&end.endpoints[1]:nullptr,rng,name+"/helper");helper[1].open(io,{end.point,end.endpoints[2].handle},io.prover()?&end.endpoints[2]:nullptr,rng,name+"/selector");index.open(io,{end.point,end.endpoints[3].handle},io.prover()?&end.endpoints[3]:nullptr,rng,name+"/index");evidence(io,role+"/constraint/"+std::to_string(kind));}
  auto r=point(io,index.padded,role+"/value-point");auto original=evaluate(io,value,r,rng,role+"/original-E"),native=evaluate(io,helper[3],r,rng,role+"/native-E-evaluation");auto pad=known(io,role+"/padding",Fr(Scale)*(Fr(1)-active(index.actual,r)));linear(io,role+"/value-binding",{native,original,pad},{Fr(1),Fr(-1),Fr(-1)},rng);evidence(io,role+"/value-binding/0");evidence(io,role+"/value-binding/1");hiddenMemory(io,helper[0],helper[3],r1::expTable(profile),factory,rng,role+"/indexed",prepared);

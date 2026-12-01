@@ -1,5 +1,6 @@
 #pragma once
 #include "paper_r7_opt2_metrics.hpp"
+#include "paper_r7_perf4_profile.hpp"
 #include "paper_r7_perf6_options.hpp"
 #include <array>
 #include <chrono>
@@ -21,7 +22,7 @@ struct WorkerStat {
  std::uint64_t calls=0,units=0;
  double wall=0,busy=0,cpu=0,dispatch_and_wait=0;
 };
-struct Context {unsigned poly_mode=0,poly_workers=0,tree_workers=0;std::uint64_t parallel_poly_rounds=0,parallel_fold_jobs=0,parallel_tree_layers=0,poly_callbacks=0,fold_callbacks=0,independent_calls=0,batched_calls=0;std::uint64_t poly_mul=0,poly_add=0,poly_pairs=0,poly_rounds=0,fold_mul=0,fold_add=0;std::array<Stat,Count> stats{};bool workers_enabled=false,rounds_enabled=false;const std::string* role=nullptr;std::array<std::array<WorkerStat,32>,unsigned(Kernel::Count)> workers{};perf6::Options options={true,true,perf6::enabled("ZKGPT_PERF6_B2")};
+struct Context {unsigned poly_mode=0,poly_workers=0,tree_workers=0;std::uint64_t parallel_poly_rounds=0,parallel_fold_jobs=0,parallel_tree_layers=0,poly_callbacks=0,fold_callbacks=0,independent_calls=0,batched_calls=0;std::uint64_t poly_mul=0,poly_add=0,poly_pairs=0,poly_rounds=0,fold_mul=0,fold_add=0;std::array<Stat,Count> stats{};bool workers_enabled=false,rounds_enabled=false;const std::string* role=nullptr;std::size_t domain=0;std::array<std::array<WorkerStat,32>,unsigned(Kernel::Count)> workers{};perf6::Options options={true,true,perf6::enabled("ZKGPT_PERF6_B2")};
  std::uint64_t a2_calls=0,a2_pairs=0,generic_product_calls=0,c2_polynomial_calls=0,c2_polynomial_pairs=0,c2_fold_calls=0,c2_fold_pairs=0,input_constructions=0,prepared_leaf_reuses=0;
 std::uint64_t weight_calls=0,weight_elements=0,weight_muls=0,weight_writes=0;
  std::uint64_t leaf_weight_calls=0,leaf_weight_elements=0,leaf_weight_muls=0,leaf_weight_payload_bytes=0;};
@@ -78,7 +79,11 @@ class Scope {
  Context* ctx_;Region region_;Scope* parent_=nullptr;Clock::time_point start_;
  double child_=0;std::uint64_t child_allocs_=0,child_bytes_=0;
  std::optional<crypto::AllocationTrace> trace_;
- public:explicit Scope(Region r,bool active=true):ctx_(active?context:nullptr),region_(r){if(ctx_){trace_.emplace();parent_=current;current=this;start_=Clock::now();}}
+ std::optional<perf4::Scope> breakdown_;
+ public:explicit Scope(Region r,bool active=true):ctx_(active?context:nullptr),region_(r){if(ctx_){
+  static const bool breakdown=std::getenv("ZKGPT_LASSO_BREAKDOWN")!=nullptr;
+  if(breakdown && r!=Total && ctx_->role)breakdown_.emplace(names[r],*ctx_->role,ctx_->domain);
+  trace_.emplace();parent_=current;current=this;start_=Clock::now();}}
  ~Scope(){if(!ctx_)return;auto wall=std::chrono::duration<double>(Clock::now()-start_).count();auto a=trace_->count(),b=trace_->bytes();auto&s=ctx_->stats[region_];++s.calls;s.wall+=wall;s.exclusive+=wall-child_;s.allocs+=a;s.bytes+=b;s.exclusive_allocs+=a-child_allocs_;s.exclusive_bytes+=b-child_bytes_;current=parent_;if(parent_){parent_->child_+=wall;parent_->child_allocs_+=a;parent_->child_bytes_+=b;}}
 };
 class RoundProfile {
@@ -101,7 +106,7 @@ public:
 };
 class Product {
  std::optional<Context> data_;Context* previous_;const std::string& role_;std::size_t n_;bool prover_,enabled_;
- public:Product(const std::string&role,std::size_t n,bool p):previous_(context),role_(role),n_(n),prover_(p),enabled_(std::getenv("ZKGPT_PERF5_PROFILE")!=nullptr){if(enabled_){data_.emplace();data_->workers_enabled=std::getenv("ZKGPT_PERF5_WORKER_PROFILE")!=nullptr;data_->role=&role_;data_->rounds_enabled=std::getenv("ZKGPT_PERF5_ROUND_PROFILE")!=nullptr;context=&*data_;}}
+ public:Product(const std::string&role,std::size_t n,bool p):previous_(context),role_(role),n_(n),prover_(p),enabled_(std::getenv("ZKGPT_PERF5_PROFILE")!=nullptr){if(enabled_){data_.emplace();data_->workers_enabled=std::getenv("ZKGPT_PERF5_WORKER_PROFILE")!=nullptr;data_->role=&role_;data_->domain=n_;data_->rounds_enabled=std::getenv("ZKGPT_PERF5_ROUND_PROFILE")!=nullptr;context=&*data_;}}
  ~Product(){if(!enabled_)return;
   if(data_->workers_enabled){
    for(unsigned kernel=0;kernel<unsigned(Kernel::Count);++kernel){

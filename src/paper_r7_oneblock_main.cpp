@@ -1,4 +1,5 @@
 #include "paper_r7_wire.hpp"
+#include "paper_r7_perf4_profile.hpp"
 #include "paper_r7_native_masked.hpp"
 #include "paper_r7_lasso_masked.hpp"
 #include "paper_r7_source_mle.hpp"
@@ -104,9 +105,12 @@ void output(int f,const std::string&s){std::size_t at=0;while(at<s.size()){auto 
 // Coverage is verifier-local state. There is no peer-supplied coverage bitmap.
 class Tracked final:public IO,public EvidenceSink {
  IO&base_;std::function<std::uint64_t()>frames_;const Coverage&plan_;std::set<std::string>expected_,done_;std::map<std::string,std::pair<std::uint64_t,std::string>>evidence_;std::string last_,attack_;bool changed_=false;mutable bool saved_=false;
+ std::map<std::string,std::pair<std::uint64_t,std::string>> provisional_;
+ std::map<std::string,std::uint64_t> sigma_completion_frames_;
  bool authenticated_=false;
  public:Tracked(IO&b,const Coverage&p,std::string attack,std::function<std::uint64_t()>frames):base_(b),frames_(std::move(frames)),plan_(p),attack_(std::move(attack)){for(auto&r:p.required)expected_.insert(r.id);}
  std::shared_ptr<const void>transcriptOwner()const override{return base_.transcriptOwner();}
+ SigmaBatchQueue* sigmaBatchQueue()override{return base_.sigmaBatchQueue();}
  bool prover()const override{return base_.prover();}std::string session()const override{return base_.session();}Digest prefix()const override{return base_.prefix();}
  Bytes message(const std::string&label,const Bytes&v={})override{last_=label;if(!prover() || attack_.empty() || changed_)return base_.message(label,v);auto b=v;if(prover() && !changed_){
   if(attack_=="wrong-commitment" && label=="SingleHyrax/rows/0"){Reader rows{b};auto n=rows.number();Writer out;out.number(n);for(std::size_t j=0;j<n;++j){auto a=rows.point();if(!j)a+=parameters(1).scalar;out.point(a);}rows.end();b=out.b;changed_=true;}
@@ -119,10 +123,33 @@ class Tracked final:public IO,public EvidenceSink {
   last_=label;return base_.bindOpeningStatement(label,bytes);
  }
  Fr coin(const std::string&s)override{last_="coin/"+s;return base_.coin(s);}
- void checkedRelation(const std::string&id)override{if(prover())return;need(expected_.count(id),("Oneblock unknown coverage evidence ID: "+id).c_str());done_.insert(id);evidence_[id]={frames_(),last_};}
- void authenticationComplete(){authenticated_=true;}
- void complete()const{need(authenticated_,"Classified authentication barrier incomplete");need(done_==expected_,("Oneblock uncovered mandatory relations: "+std::to_string(expected_.size()-done_.size())).c_str());}
- void save(bool accepted)const{
+ bool bindReconstructed(const std::string& label,const Bytes& bytes)override{
+  last_=label;
+  return base_.bindReconstructed(label,bytes);
+ }
+ void checkedRelation(const std::string&id)override{
+  if(prover())return;
+  need(expected_.count(id),("Oneblock unknown coverage evidence ID: "+id).c_str());
+  if(sigmaBatchQueue()){provisional_[id]={frames_(),last_};return;}
+  done_.insert(id);
+  evidence_[id]={frames_(),last_};
+ }
+ void finishSigmaBatchEvidence(){
+  need(!sigmaBatchQueue(),"Oneblock live Sigma phase cannot publish evidence");
+  const auto completed_at=frames_();
+  for(auto& [id,frame]:provisional_){
+   done_.insert(id);
+   evidence_[id]=std::move(frame);
+   sigma_completion_frames_[id]=completed_at;
+  }
+  provisional_.clear();
+ }
+ void authenticationComplete(){
+  need(!sigmaBatchQueue() && provisional_.empty(),"Oneblock pending Sigma authentication");
+  authenticated_=true;
+ }
+ void complete(){need(!sigmaBatchQueue() && provisional_.empty(),"Oneblock pending Sigma evidence");need(authenticated_,"Classified authentication barrier incomplete");need(done_==expected_,("Oneblock uncovered mandatory relations: "+std::to_string(expected_.size()-done_.size())).c_str());}
+ void save(bool accepted){
   if(prover() || saved_)return;
   const bool verified=accepted && authenticated_;
   if(verified)complete();
@@ -139,6 +166,9 @@ class Tracked final:public IO,public EvidenceSink {
    writeCoverageString(out,id);
    out<<",\"through_frame\":"<<e.first<<",\"last_checked_message\":";
    writeCoverageString(out,e.second);
+   const auto completed=sigma_completion_frames_.find(id);
+   if(completed!=sigma_completion_frames_.end())
+    out<<",\"sigma_batch_completed_through_frame\":"<<completed->second;
    out<<'}';
   }
   out<<"]}\n";
@@ -178,6 +208,8 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
  const auto squeezeMode=squeezeConfiguration();
 #endif
  masked::ScopedMode lasso_mode(masked::configuredMode());
+ const bool public_equality=masked::publicEqualityEnabled();
+ need(!public_equality || masked::singleEnabled(),"Lasso public Equality requires masked-research-v1");
  std::cerr<<"SUMCHECK_MODES {\"native_masked\":true,\"lasso_masked\":"<<(masked::singleEnabled()?"true":"false")<<"}\n";
  r1::init();auto started=PhaseClock::now();
  phaseDetail("startup","process-and-field-initialization",phaseSeconds(startup));
@@ -269,6 +301,10 @@ instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::sin
  ,fs::configuredPublicBinding()
 #endif
  };
+ fsBinding.lasso_public_equality=public_equality;
+ fsBinding.virtual_relations=fs::configuredVirtualRelations();
+ const auto proof_suite=fs::proofSuite(fsBinding);
+ if(public_equality || fsBinding.virtual_relations)liveSuite=proof_suite.c_str();
 #ifdef R7_COMPLETE_VERIFIER
  fs::FsVerifierIO pipe(argv[2],fsBinding);
 #else

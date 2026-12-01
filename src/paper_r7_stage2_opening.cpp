@@ -26,6 +26,12 @@ bool ScopedIO::bindOpeningStatement(const std::string&label,const Bytes&bytes){
  if(transmitted && prover())accountSent(name,bytes.size());
  return transmitted;
 }
+bool ScopedIO::bindReconstructed(const std::string& label,const Bytes& bytes){
+ const auto name=scope_+"/"+label;
+ const bool transmitted=io_.bindReconstructed(name,bytes);
+ if(transmitted && prover())accountSent(name,bytes.size());
+ return transmitted;
+}
 RegisteredCW RegisteredCW::verifier(IO&io,const TrustedRegistry&r){need(!io.prover(),"S2 verifier context role");registration(io,r.value(),nullptr,nullptr);return RegisteredCW(io,r.value());}
 RegisteredCW RegisteredCW::prover(IO&io,const Registry&r,const PCSecret&s,Random&rng){need(io.prover(),"S2 prover context role");registration(io,r,&s,&rng);return RegisteredCW(io,r);}
 void RegisteredCW::open(const PC&pc,const std::string&batch,const std::vector<Query>&queries,const PCSecret*secret,const std::vector<Hidden>*hidden,Random*rng,bool fixed){

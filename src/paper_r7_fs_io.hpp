@@ -25,11 +25,15 @@ inline constexpr const char* hashSuite="SHA256-REJECT-LE32-NONZERO-v1";
 inline constexpr const char* verifiedStatus="FS_NIZK_CANDIDATE_VERIFIED";
 enum class PublicBinding { Full, Virtual, Digest };
 PublicBinding configuredPublicBinding();
+bool configuredVirtualRelations();
 struct Binding {
  std::string proof_type,context,parameter_id;
  Bytes public_instance;
  PublicBinding public_binding=PublicBinding::Full;
+ bool lasso_public_equality=false;
+ bool virtual_relations=false;
 };
+std::string proofSuite(const Binding&);
 std::string generatorIdentity(const std::vector<G1>& trusted_extra={},bool compact=false);
 class CanonicalTranscript {
  struct Impl;std::unique_ptr<Impl>impl_;
@@ -46,6 +50,10 @@ class FsIO:public IO {
  public:~FsIO()override;FsIO(const FsIO&)=delete;FsIO&operator=(const FsIO&)=delete;
  bool prover()const override;std::string session()const override;
  bool bindOpeningStatement(const std::string&,const Bytes&)override;
+ bool bindReconstructed(const std::string&,const Bytes&)override;
+ SigmaBatchQueue* sigmaBatchQueue()override;
+ void beginSigmaBatchPhase(std::size_t capacity);
+ void finishSigmaBatchPhase();
  Bytes message(const std::string&,const Bytes& = {})override;Fr coin(const std::string&)override;Digest prefix()const override;
  void finish();std::uint64_t frames()const;std::uint64_t wireBytes()const;std::uint64_t proofBytes()const;
  std::string metadataJson()const;
