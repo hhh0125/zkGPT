@@ -487,6 +487,35 @@ int main(int argc,char**argv){try{
  if(mode=="source-mle-differential"){sourceMLEDifferential();return 0;}
 #endif
  if(mode=="rangesplit"){rangeSplitTest();return 0;}
+#ifndef KIND01_REFERENCE
+ if(mode=="padding-arithmetic"){
+  for(unsigned d=0;d<=7;++d){
+   std::vector<Fr> a,b;
+   for(unsigned bit=0;bit<d;++bit){a.emplace_back(int(bit%5)-1);b.emplace_back(int(bit%7)-2);}
+   const auto wa=r1::weights(a),wb=r1::weights(b);
+   for(std::size_t actual=0;actual<=wa.size();++actual){
+    Fr active=0,suffix=0;
+    for(std::size_t i=0;i<actual;++i)active+=wa[i];
+    for(std::size_t i=actual;i<wa.size();++i)suffix+=wa[i]*wb[i];
+    check(oneblock::detail::paddingSuffix(actual,a,&b)==suffix,"tensor suffix disagrees with explicit dot product");
+    check(Fr(1)-oneblock::detail::paddingSuffix(actual,a)==active,"active padding disagrees with explicit prefix");
+   }
+  }
+  const std::size_t width=65536;
+  const Expression expr{2,{{Fr(1),{0,1}}}};
+  std::vector<Value> factors{
+   [](std::size_t i){return Fr(int(i%13)-4);},
+   [](std::size_t i){return Fr(i<21845?0:int(i%7)-3);}
+  };
+  const auto reference=oneblock::detail::expressionPolynomial(expr,width,factors,{},true);
+  const auto result=oneblock::detail::bilinearCoefficients(width,[&](unsigned k,std::size_t i){return factors[k](i);},
+                                                              oneblock::detail::nativeWorkers());
+  check(std::equal(reference.begin(),reference.end(),result.begin(),result.end()),
+        "parallel padding polynomial disagrees with generic coefficients");
+  std::cout<<"PASS padding tensor sums and parallel coefficients"<<'\n';
+  return 0;
+ }
+#endif
  if(mode=="arithmetic"){arithmeticTest();
 #ifndef KIND01_REFERENCE
  parallelArithmeticTest();
@@ -508,10 +537,12 @@ int main(int argc,char**argv){try{
   check(argc==5,"verify requires external proof path");fs::FsVerifierIO wire(argv[4],binding);Observed io(wire);Run verifier;verifier.memory(io,n,actual,nullptr);wire.finish();
   std::cout<<"PASS independent-process verifier n="<<n<<" actual="<<actual<<" proof_bytes="<<wire.proofBytes()<<'\n';return 0;
  }
- if(mode=="range" || mode=="exp"){
+ if(mode=="range" || mode=="range-invalid-padding" || mode=="exp"){
+  const bool bad_padding=mode=="range-invalid-padding";
+  if(bad_padding)need(actual<n,"invalid padding fixture needs a tail");
   auto protocol=[&](IO&io,Random*rng){Run run;VectorFactory factory=[&](IO&live,std::string id,std::size_t a,std::size_t p,Value val){return run.oracle(live,id,a,p,val,rng);};
-   if(mode=="range"){
-    Value value=[actual](std::size_t i){return Fr(i<actual?i%4:0);};auto q=run.oracle(io,"integration/range",actual,n,io.prover()?value:Value{},rng);hiddenRange(io,q,2,factory,rng,"r7/integration/range");
+   if(mode!="exp"){
+    Value value=[actual,bad_padding](std::size_t i){return Fr(i<actual?i%4:(bad_padding && i==actual?1:0));};auto q=run.oracle(io,"integration/range",actual,n,io.prover()?value:Value{},rng);hiddenRange(io,q,2,factory,rng,"r7/integration/range");
    }else{
     Value index=[actual](std::size_t i){return Fr(i<actual?std::array<unsigned,4>{0,8190,8191,10000}[i%4]:0);};
     Value value=[actual](std::size_t i){return Fr(i<actual?r1::expValue(std::array<unsigned,4>{0,8190,8191,10000}[i%4]):0);};
@@ -521,7 +552,17 @@ int main(int argc,char**argv){try{
    for(auto&open:run.pending)open();
   };
   OSRandom rng;{fs::FsProverIO wire(path,binding);Observed io(wire);protocol(io,&rng);wire.finish();}
-  {fs::FsVerifierIO wire(path,binding);Observed io(wire);protocol(io,nullptr);wire.finish();}
+  fs::FsVerifierIO wire(path,binding);Observed io(wire);
+  try{
+   protocol(io,nullptr);wire.finish();
+  }catch(const std::runtime_error& error){
+   if(!bad_padding || std::string(error.what()).find("compressed linear relation failed")==std::string::npos)throw;
+   check(io.messages.count("r7/integration/range/zero-tail/sumcheck/round/0/recurrence/responses"),
+         "invalid padding did not reach the zero-tail recurrence");
+   std::cout<<"PASS verifier rejects a committed nonzero padding entry"<<'\n';
+   return 0;
+  }
+  need(!bad_padding,"accepted nonzero padding proof");
   std::cout<<"PASS integration "<<mode<<'\n';return 0;
  }
  OSRandom rng;Run p,v;double pt,vt;std::uint64_t bytes;std::size_t pm=0,vm=0,ps=0,vs=0,recurrences=0,coefficients=0,alpha_coins=0;double pst=0,vst=0;

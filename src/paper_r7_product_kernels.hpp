@@ -108,6 +108,18 @@ std::array<Fr,N> reduceProductPairs(std::size_t pairs,NativeWorkers& workers,con
 }
 
 template<class Load>
+std::array<Fr,3> bilinearCoefficients(std::size_t width,const Load& load,NativeWorkers& workers){
+ return reduceProductPairs<3>(width/2,workers,[&](auto& sum,std::size_t first){
+  const auto left=load(0,first),right=load(1,first);
+  const Fr dl=load(0,first+1)-left, dr=load(1,first+1)-right;
+  sum[0]+=left*right;
+  sum[1]+=left*dr+dl*right;
+  sum[2]+=dl*dr;
+ },4,6,0,0,product_polynomial_minimum);
+}
+
+
+template<class Load>
 polynomial::Cubic<Fr> singleProductCoefficients(std::size_t width,const Load& load,NativeWorkers& workers){
  return reduceProductPairs<4>(width/2,workers,[&](auto& sum,std::size_t i){
   const Fr equality=load(0,i);

@@ -2,6 +2,11 @@
 #include "paper_r7_oneblock_sumcheck.hpp"
 #include "paper_r1_exp.hpp"
 namespace zkgpt::r7::oneblock {
+namespace detail {
+// Sum public tensor-product weights for Boolean indices at or above actual.
+Fr paddingSuffix(std::size_t actual,const std::vector<Fr>& point,
+                 const std::vector<Fr>* second=nullptr);
+}
 using LeafAuthenticator=std::function<void(IO&,const Query&,const Hidden*,Random*,std::string)>;
 // Root is fixed before this reduction. Intermediate product layers are proved
 // recursively and never represented by independent unauthenticated PCs.

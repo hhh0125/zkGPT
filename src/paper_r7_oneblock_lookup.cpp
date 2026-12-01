@@ -8,6 +8,23 @@
 #include <array>
 #include <memory>
 namespace zkgpt::r7::oneblock {
+Fr detail::paddingSuffix(std::size_t actual,const std::vector<Fr>& point,const std::vector<Fr>* second){
+ need(point.size()<=28 && (!second || second->size()==point.size()),"lookup padding point shape");
+ const auto domain=std::size_t(1)<<point.size();
+ need(actual<=domain,"lookup padding extent");
+ if(actual==domain)return Fr(0);
+ Fr total=1,suffix=1;
+ // Bits are little-endian. When the new high bit of the cutoff is zero,
+ // include the entire upper half and the suffix of the lower half.
+ for(std::size_t bit=0;bit<point.size();++bit){
+  Fr low=Fr(1)-point[bit],high=point[bit];
+  if(second){low*=Fr(1)-(*second)[bit];high*=(*second)[bit];}
+  if((actual>>bit)&1)suffix*=high;
+  else suffix=low*suffix+high*total;
+  total*=low+high;
+ }
+ return suffix;
+}
 namespace {
 void evidence(IO&io,const std::string&id){if(!io.prover())checked(io,id);}
 Hidden exchange(IO&io,const std::string&role,const Fr&value,Random*rng){Hidden h;
@@ -51,11 +68,27 @@ Hidden evaluate(IO&io,const VectorOracle&v,const std::vector<Fr>&r,Random*rng,co
  }
  return authenticateEvaluation(io,v,r,value,rng,role);
 }
-Fr publicMLE(const Value&v,std::size_t n,const std::vector<Fr>&r){auto w=r1::weights(r);need(w.size()==n,"lookup public MLE dimension");Fr out=0;for(std::size_t i=0;i<n;++i)out+=v(i)*w[i];return out;}
-Fr active(std::size_t actual,const std::vector<Fr>&r){auto w=r1::weights(r);Fr out=0;for(std::size_t i=0;i<actual;++i)out+=w[i];return out;}
+Fr active(std::size_t actual,const std::vector<Fr>& r){return Fr(1)-detail::paddingSuffix(actual,r);}
 std::size_t integer(const Fr&x,std::size_t bound){auto b=r1::encode(x);std::uint64_t k=0;for(unsigned j=0;j<8;++j)k|=std::uint64_t(b[j])<<(8*j);for(unsigned j=8;j<32;++j)need(!b[j],"lookup private integer overflow");need(k<bound,"lookup private integer outside table");return std::size_t(k);}
 Value privateValues(IO&io,const std::shared_ptr<std::vector<Fr>>&v){if(!io.prover() || !v)return {};return [v](std::size_t i){return v->at(i);};}
-void tail(IO&io,const VectorOracle&q,Random*rng,const std::string&role){if(q.actual==q.padded)return;perf4::Scope scope("Lasso/padding",role,q.padded);auto r=point(io,q.padded,role+"/random");auto w=std::make_shared<std::vector<Fr>>(r1::weights(r));Value kernel=[w,actual=q.actual](std::size_t i){return i<actual?Fr(0):w->at(i);};auto zero=known(io,role+"/zero",Fr(0));std::vector<Value>f;if(io.prover())f={q.value,kernel};Expression expr{2,{{Fr(1),{0,1}}}};auto end=expressionSumcheck(io,q.padded,zero,f,expr,rng,role+"/sumcheck");need(end.endpoints.size()==2,"lookup tail endpoint count");q.open(io,{end.point,end.endpoints[0].handle},io.prover()?&end.endpoints[0]:nullptr,rng,role+"/source");constant(io,end.endpoints[1],publicMLE(kernel,q.padded,end.point),rng,role+"/kernel");}
+void tail(IO& io,const VectorOracle& q,Random* rng,const std::string& role,bool prepared){
+ if(q.actual==q.padded)return;
+ perf4::Scope scope("Lasso/padding",role,q.padded);
+ const auto r=point(io,q.padded,role+"/random");
+ std::vector<Fr> weights;
+ std::vector<Value> factors;
+ if(io.prover()){
+  weights=prepared?detail::productEqualityWeights(r,detail::nativeWorkers()):r1::weights(r);
+  factors={
+   [&q](std::size_t i){return privateEntry(q,i);},
+   [&q,&weights](std::size_t i){return i<q.actual?Fr(0):weights[i];}
+  };
+ }
+ const auto initial=known(io,role+"/zero",Fr(0));
+ const auto end=detail::paddingSumcheck(io,q.padded,initial,factors,rng,role+"/sumcheck",prepared);
+ q.open(io,{end.point,end.endpoints[0].handle},io.prover()?&end.endpoints[0]:nullptr,rng,role+"/source");
+ constant(io,end.endpoints[1],detail::paddingSuffix(q.actual,r,&end.point),rng,role+"/kernel");
+}
 }
 void hiddenProduct(IO&io,std::size_t n,const Hidden&root,Value leaves,const LeafAuthenticator&auth,Random*rng,const std::string&role,const std::shared_ptr<std::vector<Fr>>&prepared_leaves,bool allow_specialized){
  perf6::ScopedMessages message_options(perf6::enabled("ZKGPT_PERF6_B2"));
@@ -255,7 +288,7 @@ void hiddenRange(IO&io,const VectorOracle&q,unsigned bits,const VectorFactory&fa
  values.reset();}
  {perf4::Scope scope("Lasso/range-reconstruction",role,q.padded);
  auto r=point(io,q.padded,role+"/row");std::vector<Hidden>opened{evaluate(io,q,r,rng,role+"/query")};std::vector<Fr>coeff{Fr(-1)};Fr scale=1;for(unsigned h=0;h<count;++h){opened.push_back(evaluate(io,digits[h],r,rng,role+"/digit-evaluation/"+std::to_string(h)));coeff.push_back(scale);scale*=Fr(512);}linear(io,role+"/reconstruction",opened,coeff,rng);evidence(io,role+"/reconstruction");for(unsigned h=0;h<count;++h)evidence(io,role+"/digit/"+std::to_string(h)+"/opening");}
- for(unsigned h=0;h<count;++h){std::vector<Fr>table;{perf4::Scope scope("Lasso/range-table",role,std::size_t(1)<<std::min(9u,bits-9*h));table.resize(std::size_t(1)<<std::min(9u,bits-9*h));for(std::size_t j=0;j<table.size();++j)table[j]=Fr(j);}hiddenMemory(io,digits[h],digits[h],table,factory,rng,role+"/memory/"+std::to_string(h),prepared);}tail(io,q,rng,role+"/zero-tail");evidence(io,role+"/zero-tail"); // Includes a verifier-known empty tail when actual==padded.
+ for(unsigned h=0;h<count;++h){std::vector<Fr>table;{perf4::Scope scope("Lasso/range-table",role,std::size_t(1)<<std::min(9u,bits-9*h));table.resize(std::size_t(1)<<std::min(9u,bits-9*h));for(std::size_t j=0;j<table.size();++j)table[j]=Fr(j);}hiddenMemory(io,digits[h],digits[h],table,factory,rng,role+"/memory/"+std::to_string(h),prepared);}tail(io,q,rng,role+"/zero-tail",prepared);evidence(io,role+"/zero-tail"); // Includes a verifier-known empty tail when actual==padded.
 }
 void hiddenRangeBinding(IO&io,const VectorOracle&source,const VectorOracle&encoded,unsigned bits,bool sign,Random*rng,const std::string&role){pairShape(source,encoded);need(bits>=1 && bits<=126,"lookup binding bitwidth");Writer identity;identity.text(source.id);identity.text(encoded.id);identity.number(bits);identity.number(sign);bindPublic(io,role+"/identity",identity.b);auto r=point(io,source.padded,role+"/point");auto s=evaluate(io,source,r,rng,role+"/source"),q=evaluate(io,encoded,r,rng,role+"/encoded");Fr bias=sign?Fr(1):Fr(0);if(sign)for(unsigned i=1;i<bits;++i)bias*=Fr(2);auto b=known(io,role+"/bias",bias*active(source.actual,r));linear(io,role+"/relation",{q,s,b},{Fr(1),Fr(-1),Fr(-1)},rng);}
 void hiddenExp(IO&io,const VectorOracle&index,const VectorOracle&value,r1::ExpProfile profile,const VectorFactory&factory,Random*rng,const std::string&role,bool prepared){

@@ -22,6 +22,8 @@ inline void checked(IO&io,std::string id){if(id.rfind("r7/",0)==0)id.erase(0,3);
 struct ProductInputs {const std::vector<Fr>&equality;const std::vector<Fr>&children;};
 namespace detail {
 struct MatrixArithmetic;
+Reduction paddingSumcheck(IO&,std::size_t,const Hidden&,const std::vector<Value>&,
+                          Random*,const std::string&,bool parallel);
 
 void nativeMatrixTerminal(IO&,const Hidden&,const std::vector<Hidden>&,Random*,const std::string&);
 // Internal borrowed pair: shared equality, independent interleaved child arrays.
