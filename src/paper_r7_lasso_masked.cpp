@@ -1,5 +1,5 @@
 #include "paper_r7_lasso_masked.hpp"
-#include "paper_r7_hyrax_a3.hpp"
+#include "paper_r7_hyrax_a2.hpp"
 #include "paper_r7_stage2_opening.hpp"
 #include "paper_r7_perf5_profile.hpp"
 #include "paper_r7_product_kernels.hpp"
@@ -38,17 +38,21 @@ struct Mask {
    for(unsigned i=1;i<=3*m;++i)future_sum+=a[i];}
   {Timer timer(measure.seconds[1]);perf5::Scope commit(perf5::MaskCommitment);Writer w;if(io.prover()){commitment=hyrax_a3::vectorCommit(a,blind);w.point(commitment);}auto bytes=io.message(role+"/mask-vector",w.b);Reader r{bytes};commitment=r.point();r.end();sum=exchangeHidden(io,role+"/sum",io.prover()?r1::dot(a,t):Fr(0),rng);}
   {Timer timer(measure.seconds[2]);perf5::Scope opening(perf5::MaskSumOpening);open(io,sum,t,rng,role+"/sum-opening");}
-  rho=io.coin(role+"/rho");
+  rho=io.coin(role+"/rho");need(!rho.isZero(),"Lasso mask rho must be nonzero");
   {Timer timer(measure.seconds[3]);Writer w;if(io.prover())w.scalar(initial.value+rho*sum.value);auto bytes=io.message(role+"/initial-claim",w.b);Reader r{bytes};claim=r.scalar();r.end();
    linear(io,{initial,sum,publicHidden(io,role+"/public-initial",claim)},{Fr(1),rho,Fr(-1)},rng,role+"/initial-boundary");
   }
  }
  void open(IO&io,const Hidden&h,const std::vector<Fr>&weights,Random*rng,const std::string&name){
   hyrax_a3::DotWitness witness;if(io.prover()){witness.values=a;witness.blind=blind;witness.evaluation=h;}
-  perf5::Scope a3(perf5::A3);
   stage2::ScopedIO scoped(io,name);
   auto* workers=io.prover() && padded>=32?&detail::nativeWorkers():nullptr;
-  hyrax_a3::dotProduct(scoped,commitment,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+  if(hyrax_a2::selectedForMaskOpenings()){
+   hyrax_a2::dotProduct(scoped,name,commitment,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+  }else{
+   perf5::Scope a3(perf5::A3);
+   hyrax_a3::dotProduct(scoped,commitment,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+  }
  }
  std::array<Fr,4>round(unsigned i){
   need(i<m,"mask round index");

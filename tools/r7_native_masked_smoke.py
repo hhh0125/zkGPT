@@ -4,6 +4,8 @@ ROOT=Path('/home/yttan/project/zkGPT/zkGPT-main/zkGPT-work');os.chdir(ROOT)
 B=Path(sys.argv[1]).resolve()
 S=Path(tempfile.mkdtemp(prefix='native-gkr-tests-',dir=B.parent))
 ENV={k:v for k,v in os.environ.items() if not k.startswith(('ZKGPT_','R7_'))};runs=[]
+if 'ZKGPT_SMALL_OPENING_PROTOCOL' in os.environ:
+ ENV['ZKGPT_SMALL_OPENING_PROTOCOL']=os.environ['ZKGPT_SMALL_OPENING_PROTOCOL']
 for kind,ns in [('matrix',[1,2]),('native',[4]),('fconn',[2])]:
  for n in ns:
   proof=S/f'{kind}-{n}.proof'

@@ -1,4 +1,5 @@
 #include "paper_r7_hyrax_a3.hpp"
+#include "paper_r7_large_opening_research.hpp"
 #include "paper_r7_a3_fold.hpp"
 #include "paper_r7_perf4_profile.hpp"
 #include <algorithm>
@@ -70,6 +71,7 @@ void knowledge(IO&io,const G1&xi,const Handle&tau,const G1*g,std::size_t n,const
   d.reserve(n);
   for(std::size_t i=0;i<n;++i)d.push_back(rng->scalar());
   rv=rng->scalar();dy=rng->scalar();ry=rng->scalar();
+  ++measurement().standalone_scalar_muls;
   masks.point(wideMSM(g,d.data(),n)+p.hiding*rv);masks.point(scalarCommit(dy,ry));
  }
  auto b=exchange(io,"A3/knowledge/masks",masks.b,false);
@@ -80,13 +82,14 @@ void knowledge(IO&io,const G1&xi,const Handle&tau,const G1*g,std::size_t n,const
  b=exchange(io,"A3/knowledge/responses",response.b,false);
  if(!io.prover()){
   Reader rr{b};std::vector<Fr>z;z.reserve(n);for(std::size_t i=0;i<n;++i)z.push_back(rr.scalar());auto zv=rr.scalar(),zy=rr.scalar(),zr=rr.scalar();rr.end();
+  measurement().standalone_scalar_muls+=2;
   need(wideMSM(g,z.data(),n)+p.hiding*zv==D+xi*c,"A3 vector knowledge equation failed");
   G1 points[]{p.scalar,p.hiding,tau.point};
   const Fr scalars[]{zy,zr,-c};
   need(wideMSM(points,scalars,3)==B,"A3 scalar knowledge equation failed");
  }
 }
-// Literal Appendix A.3 Figures7–8. Public API always establishes knowledge first.
+// Appendix A.3 Figures 7–8. The Full12 A3 entry establishes both input openings first.
 void prooflog(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const G1*bases,const DotWitness*w,Random*rng,zkgpt::Workers* workers=nullptr){
  perf4::Scope core("IPA/core",io.prover()?"P":"V",a.size());
  const auto p=parameters(1);G1 U;if(!io.prover())U=xi+tau.point;std::vector<G1>g;std::vector<Fr>aa,x;Fr y=0,blind=0;
@@ -117,6 +120,7 @@ void prooflog(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const G
     };
     const auto terms=half+(half<=8?2:0);
     recordMSM(terms);recordMSM(terms);
+    if(half>8)measurement().standalone_scalar_muls+=4;
     // Diagnostic counters are owner-thread only. Leave the diagnostic
     // MSM trace on this thread and parallelize the normal execution.
     if(workers && workers->count()>1 && half>=512 && !opt2MetricsEnabled()){
@@ -136,6 +140,7 @@ void prooflog(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const G
   if(io.prover()){
    {perf4::Scope phase("IPA/witness-fold",label,half);for(std::size_t i=0;i<half;++i)x[i]=c*x[i]+inv*x[i+half];}
    {perf4::Scope phase("IPA/coefficient-fold",label,half);for(std::size_t i=0;i<half;++i)aa[i]=inv*aa[i]+c*aa[i+half];}
+   ++measurement().generator_fold_calls;measurement().generator_fold_combinations+=half;
    {perf4::Scope phase("IPA/generator-fold",label,half);detail::foldGenerators(g.data(),half,inv,c,workers);}
    x.resize(half);aa.resize(half);g.resize(half);y+=c2*left+i2*right;blind+=c2*rl+i2*rr;
   }
@@ -174,8 +179,8 @@ void prooflog(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const G
  if(!io.prover()){
   Reader zr{b};auto z1=zr.scalar(),z2=zr.scalar();zr.end();
   perf4::Scope terminal("IPA/terminal-check",tau.role,a.size());
-  // U is still xi + tau. Its deferred terms enter this one terminal
-  // equation, after both independent knowledge equations already passed.
+  // The deferred terms of the combined U enter this single terminal equation.
+  // The guarded entry has already checked both independent input openings.
   const auto multiplier=c*ahat;
   for(std::size_t i=0;i<cross_count;++i)cross_scalars[i]*=multiplier;
   auto append=[&](const G1&point,const Fr&scalar){
@@ -270,6 +275,10 @@ void writeOptimizationStats(std::ostream&out){
      <<",\"verifier_weights_seconds\":"<<s.weights_seconds<<",\"verifier_terminal_seconds\":"<<s.terminal_seconds<<"}\n";
  }
 }
+G1 openingMSM(const G1*g,const Fr*x,std::size_t n){
+ need(n && n<=maxDot+2,"wide opening MSM bound");
+ return wideMSM(g,x,n);
+}
 G1 vectorCommit(const std::vector<Fr>&x,const Fr&r){auto g=generatorView(x.size());return wideMSM(g.data(),x.data(),g.size())+parameters(1).hiding*r;}
 void dotProduct(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const DotWitness*w,Random*rng,zkgpt::Workers* workers){
  ++measurement().dot_product_calls;
@@ -279,6 +288,16 @@ void dotProduct(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const
  publicBinding(io,"A3/statement",binding.b);auto g=generatorView(a.size());
  if(io.prover())need(w && rng && w->values.size()==a.size(),"A3 private input shape");
  auto start=std::chrono::steady_clock::now();knowledge(io,xi,tau,g.data(),g.size(),w,rng);auto next=std::chrono::steady_clock::now();measurement().guard_seconds+=std::chrono::duration<double>(next-start).count();prooflog(io,xi,tau,a,g.data(),w,rng,workers);measurement().core_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-next).count();
+}
+void research::mergedRelationCore(IO&io,const G1&xi,const Handle&tau,const std::vector<Fr>&a,
+                                    const DotWitness*w,Random*rng,zkgpt::Workers* workers){
+ dimension(a.size());
+ need(tau.session==io.session(),"Compact A3 wrong core session");
+ need(io.prover()?(w && rng && w->values.size()==a.size()):(!w && !rng),"Compact A3 core witness boundary");
+ const auto g=generatorView(a.size(),workers);
+ const auto start=Clock::now();
+ prooflog(io,xi,tau,a,g.data(),w,rng,workers);
+ measurement().core_seconds+=seconds(start);
 }
 void dotProductTrustedR6Basis(IO&io,const r1::PCSpec&approved,const G1&xi,const Handle&tau,const std::vector<Fr>&a,const DotWitness*w,Random*rng){
  approved.validate();need(approved.layout==r1::Layout::RowMajor && a.size()==approved.columns && a.size() && a.size()<=maxTrustedR6Dot && !(a.size()&(a.size()-1)),"A3 trusted R6 RowMajor dimension/layout");

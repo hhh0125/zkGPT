@@ -216,6 +216,100 @@ void benchmarkWide(unsigned workers,const std::string&mode){
           <<2*columns*(sizeof(G1)+sizeof(Fr))<<','<<rows*columns<<",0\n";
 }
 
+void benchmarkCommit(std::size_t columns,unsigned threads){
+ using Clock=std::chrono::steady_clock;
+ auto elapsed=[](Clock::time_point start){return std::chrono::duration<double>(Clock::now()-start).count();};
+ const std::array<std::size_t,5> counts{24576,1100003,250101,295311,310017};
+ const auto plan=sh::makeCategoryPlan(counts,std::string(64,'a'),columns);
+ std::vector<std::vector<Fr>> data(plan.segments.size());
+ std::vector<oneblock::Value> sources;
+ std::vector<sh::SourceWindow> windows;
+ for(std::size_t k=0;k<data.size();++k){
+  auto& segment=data[k];segment.resize(plan.segments[k].actual);
+  for(std::size_t i=0;i<segment.size();++i){
+   const std::size_t input[]{i,k};
+   segment[i].setHashOf(input,sizeof(input));
+  }
+  sources.emplace_back([&,k](std::size_t i){return data[k].at(i);});
+  windows.emplace_back([&,k](std::size_t i,std::size_t n){
+   const auto count=std::min(n,std::size_t(4096)-i%4096);
+   return oneblock::unified::InputWindow{data[k].data()+i,count};
+  });
+ }
+ std::vector<Fr> point(sh::bits(plan.domain),Fr(3));
+ for(unsigned repetition=0;repetition<3;++repetition){
+  oneblock::SessionRandom rng;
+  auto secret=sh::commit(plan,sources,rng,threads,windows);
+  sh::mappedQueryTerms(plan,point,[&](const sh::QueryTerm& term){
+   const auto started=Clock::now();
+   const auto witness=sh::foldWitness(secret,term,threads);
+   std::cout<<"FOLD_BENCH {\"columns\":"<<columns<<",\"threads\":"<<threads
+            <<",\"repetition\":"<<repetition<<",\"seconds\":"<<elapsed(started)
+            <<",\"query_value\":\""<<r1::dot(witness.values,term.right).getStr()<<"\"}\n";
+  });
+ }
+}
+
+void matrixProof(bool prover,std::size_t columns,const std::string& path){
+ const auto p=sh::makeCategoryPlan({37,0,33001,0,0},std::string(64,'a'),columns);
+ const fs::Binding binding{"Unit","rectangular-matrix",std::string(64,'a'),Bytes{5,7,9}};
+ auto execute=[&](fs::FsIO& io){
+  oneblock::SessionRandom rng;
+  std::optional<sh::Secret> secret;
+  if(prover){
+   std::vector<oneblock::Value> sources;
+   for(std::size_t k=0;k<p.segments.size();++k)
+    sources.emplace_back([k](std::size_t i){return Fr((i+1)*(k+1));});
+   secret=sh::commit(p,std::move(sources),rng,4);
+  }
+  auto pc=sh::exchange(io,p,secret?&*secret:nullptr);
+  std::vector<Fr> q;
+  for(unsigned i=0;i<sh::bits(p.domain);++i)q.push_back(io.coin("rectangular/r/"+std::to_string(i)));
+  sh::evaluateAndOpen(io,pc,q,{},secret?&*secret:nullptr,prover?&rng:nullptr,"rectangular");
+  io.finish();
+  std::cout<<io.metadataJson()<<'\n';
+ };
+ if(prover){fs::FsProverIO io(path,binding);execute(io);}
+ else{fs::FsVerifierIO io(path,binding);execute(io);}
+}
+void rectangular(){
+ const std::array<std::size_t,5> counts{37,0,33001,0,0};
+ const auto baseline=sh::makeCategoryPlan(counts,std::string(64,'a'));
+ std::vector<oneblock::Value> sources;
+ for(std::size_t k=0;k<baseline.segments.size();++k)
+  sources.emplace_back([k](std::size_t i){return Fr((i+1)*(k+1));});
+ std::vector<Fr> q;
+ for(unsigned i=0;i<sh::bits(baseline.domain);++i)q.emplace_back(i+2);
+ FixedRandom rng;
+ auto s=sh::commit(baseline,sources,rng);
+ const auto expected=sh::evaluate(s,q);
+ Fr direct=0;
+ for(const auto& run:baseline.runs)for(std::size_t i=0;i<run.count;++i){
+  const auto coordinate=run.physical_offset+i;
+  Fr weight(1);
+  for(std::size_t bit=0;bit<q.size();++bit)weight*=((coordinate>>bit)&1)?q[bit]:Fr(1)-q[bit];
+  direct+=weight*sources[run.source](run.source_offset+i);
+ }
+ need(direct==expected,"rectangular independent logical coordinate MLE");
+ for(const std::size_t columns:{8192,16384,32768,65536}){
+  const auto p=sh::makeCategoryPlan(counts,std::string(64,'a'),columns);
+  need(p.columns==columns && p.rows==baseline.domain/columns,"rectangular shape");
+  FixedRandom rectangular_rng;
+  auto other=sh::commit(p,sources,rectangular_rng,4);
+  need(sh::evaluate(other,q)==expected,"rectangular MLE differs");
+  sh::mappedQueryTerms(p,q,[&](const sh::QueryTerm& term){
+   auto folded=sh::foldWitness(other,term,4);
+   need(r1::dot(folded.values,term.right)==expected,"rectangular folded MLE differs");
+  });
+  rejects([&]{sh::decode(sh::encode(other.pc),baseline);},"untrusted suite/layout/shape");
+ }
+ auto invalid=baseline;
+ ++invalid.runs[0].count;
+ FixedRandom invalid_rng;
+ rejects([&]{sh::commit(invalid,sources,invalid_rng);},"category physical mapping");
+ rejects([&]{sh::matrixShape(std::size_t(1)<<30,8192);},"single physical matrix dimensions");
+ std::cout<<"PASS rectangular layout independent MLE and codec differential\n";
+}
 void differential(){
  auto p=sh::makeCategoryPlan({37,0,50001,0,0},std::string(64,'a'));
  std::vector<std::vector<Fr>>data(2);
@@ -223,7 +317,12 @@ void differential(){
  std::vector<sh::SourceWindow>windows;
  std::atomic<std::size_t>reads{0};
  for(std::size_t k=0;k<data.size();++k){
-  for(std::size_t j=0;j<p.segments[k].actual;++j)data[k].emplace_back(Fr((k+1)*(j+1)));
+  data[k].resize(p.segments[k].actual);
+  for(std::size_t j=0;j<data[k].size();++j){
+   const std::size_t input[]{j,k};
+   data[k][j].setHashOf(input,sizeof(input));
+  }
+  data[k][0]=0;data[k][1]=-Fr(1);
   sources.emplace_back([&,k](std::size_t j){++reads;return data[k].at(j);});
   windows.emplace_back([&,k](std::size_t j,std::size_t n){
    const auto count=std::min(n,std::size_t(103)-j%103);
@@ -231,6 +330,20 @@ void differential(){
   });
  }
  const auto original=data;
+ const auto* setup=std::getenv("ZKGPT_SINGLE_COMMIT_KERNEL");
+ const std::string saved=setup?setup:"";
+ setenv("ZKGPT_SINGLE_COMMIT_KERNEL","baseline",1);
+ FixedRandom expected_rng;
+ const auto expected=sh::commit(p,sources,expected_rng,1);
+ reads=0;
+ setenv("ZKGPT_SINGLE_COMMIT_KERNEL","optimized",1);
+ for(const unsigned workers:{1,4,8,16,32}){
+  FixedRandom row_rng;
+  const auto candidate=sh::commit(p,sources,row_rng,workers,windows);
+  need(candidate.pc.rows()==expected.pc.rows() && candidate.blinds==expected.blinds,"shared GLV fixed blind equality");
+ }
+ if(setup)setenv("ZKGPT_SINGLE_COMMIT_KERNEL",saved.c_str(),1);
+ else unsetenv("ZKGPT_SINGLE_COMMIT_KERNEL");
  FixedRandom parallel_rng,serial_rng;
  auto s=sh::commit(p,sources,parallel_rng,4,windows);
  need(reads==0 && data==original,"bounded spans require no per-element callback or mutation");
@@ -310,4 +423,4 @@ int main(int argc,char**argv){try{r1::init();std::string mode=argc>1?argv[1]:"al
  need(argc==3,"prove|verify PROOF");fs::Binding binding{"OneblockSingleHyrax","single-root-generated-layout",fs::generatorIdentity(),Bytes{1,2,3}};
  std::unique_ptr<fs::FsIO>io;if(mode=="prove")io=std::make_unique<fs::FsProverIO>(argv[2],binding);else io=std::make_unique<fs::FsVerifierIO>(argv[2],binding);
  protocol(*io);io->finish();std::cout<<io->metadataJson()<<'\n';return 0;
- }if(mode=="bench-wide" || mode=="bench-opening" || mode=="bench-a3" || mode=="bench-sparse"){benchmarkWide(argc>2?unsigned(std::stoul(argv[2])):4,mode);return 0;}if(mode=="bench-generator-identity"){generatorIdentityBenchmark();return 0;}if(mode=="bench"){benchmark(argc>2?unsigned(std::stoul(argv[2])):4);return 0;}if(mode=="all" || mode=="layout"){layout(8);layout(1u<<24);layout((1u<<24)+3);bounds();borrowed();}if(mode=="all" || mode=="msm"){msm();differential();}return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+ }if(mode=="matrix-prove" || mode=="matrix-verify"){need(argc==4,"matrix mode C PROOF");matrixProof(mode=="matrix-prove",std::stoull(argv[2]),argv[3]);return 0;}if(mode=="bench-commit"){need(argc==4,"bench-commit C THREADS");benchmarkCommit(std::stoull(argv[2]),std::stoul(argv[3]));return 0;}if(mode=="bench-wide" || mode=="bench-opening" || mode=="bench-a3" || mode=="bench-sparse"){benchmarkWide(argc>2?unsigned(std::stoul(argv[2])):4,mode);return 0;}if(mode=="bench-generator-identity"){generatorIdentityBenchmark();return 0;}if(mode=="bench"){benchmark(argc>2?unsigned(std::stoul(argv[2])):4);return 0;}if(mode=="all" || mode=="layout"){layout(8);layout(1u<<24);layout((1u<<24)+3);bounds();borrowed();}if(mode=="all" || mode=="msm"){msm();differential();rectangular();}return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -61,6 +61,7 @@ add_library(paper_r7 STATIC
     paper_r7_framework.cpp
     paper_r7_fs_io.cpp
     paper_r7_full12_model.cpp
+    paper_r7_hyrax_a2.cpp
     paper_r7_hyrax_a3.cpp
     paper_r7_lookup_prepare.cpp
     paper_r7_master_layout.cpp
@@ -208,6 +209,13 @@ endif()
 
 option(ZKGPT_NATIVE_MASKED_TESTS "Build Native GKR masking research tests" OFF)
 if(ZKGPT_NATIVE_MASKED_TESTS)
+ add_executable(r7_hyrax_a2_tests paper_r7_hyrax_a2_tests.cpp)
+ target_link_libraries(r7_hyrax_a2_tests PRIVATE paper_r7)
+ target_link_options(r7_hyrax_a2_tests PRIVATE -Wl,--gc-sections)
+ add_test(NAME r7_hyrax_a2 COMMAND r7_hyrax_a2_tests)
+endif()
+
+if(ZKGPT_NATIVE_MASKED_TESTS)
  add_executable(r7_native_masked_tests paper_r7_native_masked_tests.cpp)
  target_link_libraries(r7_native_masked_tests PRIVATE paper_r7)
  target_compile_options(r7_native_masked_tests PRIVATE -ffunction-sections -fdata-sections)
@@ -302,6 +310,10 @@ if(ZKGPT_CATEGORY_FROZEN_TESTS)
  add_test(NAME r7_single_root_layout COMMAND r7_single_root_tests layout)
  add_test(NAME r7_single_root_msm COMMAND r7_single_root_tests msm)
  add_test(NAME r7_single_root_protocol COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/r7_single_root_tests.py $<TARGET_FILE:r7_single_root_tests>)
+ add_executable(r7_large_opening_tests paper_r7_large_opening_tests.cpp paper_r7_large_opening_research.cpp)
+ target_link_libraries(r7_large_opening_tests PRIVATE paper_r7)
+ target_link_options(r7_large_opening_tests PRIVATE -Wl,--gc-sections)
+ add_test(NAME r7_large_opening_research COMMAND r7_large_opening_tests)
 endif()
 
 option(ZKGPT_CIRCUIT_SQUEEZE_TESTS "Build public circuit squeeze plan tests" OFF)

@@ -45,7 +45,18 @@ Fr Random::scalar(bool nonzero){curve();for(unsigned i=0;i<4096;++i){auto b=byte
 Parameters parameters(std::size_t n){return trusted(n);}
 void validate(const Parameters&p){need(p.suite==suite,"R7 wrong generator suite");const auto&e=trusted(p.columns.size());need(p.scalar==e.scalar && p.hiding==e.hiding && p.columns==e.columns,"R7 generators differ from independently derived suite");}
 Metrics& metrics(){static Metrics m;return m;}
-G1 msm(const std::vector<G1>&g,const std::vector<Fr>&x){need(g.size()==x.size() && !g.empty() && g.size()<=65,"R7 bounded MSM shape");auto&m=metrics();++m.msm_calls;m.msm_terms+=g.size();m.max_msm=std::max<std::uint64_t>(m.max_msm,g.size());MSMTrace trace(x.size());G1 out;G1::mulVec(out,const_cast<G1*>(g.data()),const_cast<Fr*>(x.data()),x.size());return out;}
+G1 msm(const std::vector<G1>&g,const std::vector<Fr>&x){
+ need(g.size()==x.size() && !g.empty() && g.size()<=65,"R7 bounded MSM shape");
+ return msm(g.data(),x.data(),x.size());
+}
+G1 msm(const G1*g,const Fr*x,std::size_t n){
+ need(n && n<=130,"R7 bounded MSM shape");
+ auto&m=metrics();++m.msm_calls;m.msm_terms+=n;m.max_msm=std::max<std::uint64_t>(m.max_msm,n);
+ MSMTrace trace(n);G1 out;
+ // The bundled MCL mulVec uses caller-local GLV tables.
+ G1::mulVec(out,const_cast<G1*>(g),x,n);
+ return out;
+}
 G1 scalarCommit(const Fr&v,const Fr&r){
  const auto&p=trusted(1);
  G1 bases[]{p.scalar,p.hiding};

@@ -4,7 +4,7 @@
 #include <set>
 namespace zkgpt::r7::oneblock::classified {
 single::Plan singlePlan(const Layout&layout,const std::vector<Fr>&x){
- if(layout.category_mode){std::array<std::size_t,5>actual{};for(unsigned k=0;k<5;++k)actual[k]=layout.categories[k].actual;need(x.size()==actual[0],"category public X shape");return single::makeCategoryPlan(actual,identity(layout));}
+ if(layout.category_mode){(void)single::useLargeA2();std::array<std::size_t,5>actual{};for(unsigned k=0;k<5;++k)actual[k]=layout.categories[k].actual;need(x.size()==actual[0],"category public X shape");return single::makeCategoryPlan(actual,identity(layout),single::configuredCategoryColumns());}
  need(!x.empty() && x.size()<=32768,"single frozen public X maximum 32768");std::vector<unified::Block>blocks;std::vector<std::size_t>actual{x.size()};
  for(auto&r:layout.roots){unsigned category=r.model?1:(r.id.rfind("C_aux",0)==0?2:3);need(r.model || r.id.rfind("C_aux",0)==0 || r.id.rfind("C_lookup/",0)==0,"single unknown native source category");blocks.push_back({category,r.padded});actual.push_back(r.actual);}
  std::vector<std::string>ids{"public/X"};for(const auto&r:layout.roots)ids.push_back(r.id);

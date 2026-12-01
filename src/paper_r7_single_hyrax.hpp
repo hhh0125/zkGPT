@@ -30,9 +30,11 @@ Plan makePlan(const unified::Packing&,const std::vector<std::size_t>&actual,
  const std::string&source_identity,const std::vector<std::string>&source_ids={},const std::vector<PublicCell>&native_public={});
 // Category segments are consecutive and may be unaligned. No storage chunk
 // contributes padding or a protocol identity. Empty categories have no segment.
-Plan makeCategoryPlan(const std::array<std::size_t,5>&actual,const std::string&source_identity);
+Plan makeCategoryPlan(const std::array<std::size_t,5>&actual,const std::string&source_identity,std::size_t columns=0);
 void validateCategoryPlan(const Plan&);
-PhysicalCommitmentLayout matrixShape(std::size_t actual);
+PhysicalCommitmentLayout matrixShape(std::size_t actual,std::size_t columns=0);
+std::size_t configuredCategoryColumns();
+bool useLargeA2();
 unsigned bits(std::size_t);
 Bytes descriptor(const Plan&);
 using SourceWindow=std::function<unified::InputWindow(std::size_t,std::size_t)>;

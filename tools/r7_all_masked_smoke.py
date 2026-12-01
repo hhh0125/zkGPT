@@ -4,6 +4,8 @@ ROOT=Path('/home/yttan/project/zkGPT/zkGPT-main/zkGPT-work')
 S=Path(sys.argv[1]).resolve().parent
 out=Path(tempfile.mkdtemp(prefix='combined-tests-',dir=S));binary=sys.argv[1]
 env={k:v for k,v in os.environ.items() if not k.startswith(('ZKGPT_','R7_'))}
+if 'ZKGPT_SMALL_OPENING_PROTOCOL' in os.environ:
+ env['ZKGPT_SMALL_OPENING_PROTOCOL']=os.environ['ZKGPT_SMALL_OPENING_PROTOCOL']
 records=[]
 def run(name,args,expected=0):
  cmd=[binary,*args];p=subprocess.run(cmd,cwd=ROOT,capture_output=True,text=True,env=env)

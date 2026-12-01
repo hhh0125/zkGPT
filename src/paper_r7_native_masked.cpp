@@ -1,6 +1,6 @@
 #include "paper_r7_native_masked.hpp"
 #include "paper_r7_matrix_arithmetic.hpp"
-#include "paper_r7_hyrax_a3.hpp"
+#include "paper_r7_hyrax_a2.hpp"
 #include "paper_r7_native_workers.hpp"
 #include "paper_r7_stage2_opening.hpp"
 #include <cstdlib>
@@ -47,7 +47,11 @@ Mask::Mask(IO&io,unsigned m,const Hidden&initial,Random*rng,std::string role,Pha
 void Mask::open(IO&io,const Hidden&h,const std::vector<Fr>&weights,Random*rng,const std::string&name){
  hyrax_a3::DotWitness witness;if(io.prover()){witness.values=coefficients_;witness.blind=blind_;witness.evaluation=h;}
  auto*workers=io.prover() && padded_>=32?&detail::nativeWorkers():nullptr;
- stage2::ScopedIO scoped(io,name);hyrax_a3::dotProduct(scoped,commitment_,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+ stage2::ScopedIO scoped(io,name);
+ if(hyrax_a2::selectedForMaskOpenings())
+  hyrax_a2::dotProduct(scoped,name,commitment_,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+ else
+  hyrax_a3::dotProduct(scoped,commitment_,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
 }
 Fr Mask::round(IO&io,const std::array<Fr,3>&original){
  need(!finished_ && point_.size()<variables_,"Native mask round state");unsigned i=point_.size();Writer w;

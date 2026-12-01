@@ -21,6 +21,7 @@ void validate(const Parameters&);
 struct Metrics{std::uint64_t msm_calls=0,msm_terms=0,max_msm=0;};
 Metrics& metrics();
 G1 msm(const std::vector<G1>&,const std::vector<Fr>&);
+G1 msm(const G1*,const Fr*,std::size_t);
 struct PCSpec{std::string suite=crypto::suite,role,layout="column-major-i+R*j";std::size_t actual=0,padded=0,rows=0,columns=0;static PCSpec make(const std::string&,std::size_t,std::size_t);};
 struct PC{PCSpec spec;std::vector<G1>rows;};
 struct PCSecret{PC public_pc;std::vector<Fr>values,blinds;};

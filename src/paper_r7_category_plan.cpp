@@ -5,14 +5,14 @@ namespace {
 constexpr const char*names[]{"X","W","Aux","LookupQueries","LookupHelpers"};
 std::size_t pow2(std::size_t n){need(n && n<=maxDomain,"category size overflow");std::size_t p=1;while(p<n)p*=2;return p;}
 }
-Plan makeCategoryPlan(const std::array<std::size_t,5>&actual,const std::string&id){
+Plan makeCategoryPlan(const std::array<std::size_t,5>&actual,const std::string&id,std::size_t columns){
  Plan p;p.category_mode=true;p.source_identity=id;std::size_t logical=0,actual_values=0;
  for(std::size_t k=0;k<5;++k){if(!actual[k])continue;auto padded=pow2(actual[k]);need(logical<=maxDomain-padded && actual_values<=maxDomain-actual[k],"category cumulative bound");
   p.segments.push_back({logical,actual[k],padded,logical,actual[k],false,names[k]});
   p.runs.push_back({p.segments.size()-1,0,actual[k],logical});logical+=padded;actual_values+=actual[k];
  }
  need(actual_values,"category all-empty witness");p.logical_values=actual_values;p.domain=pow2(logical);
- static_cast<PhysicalCommitmentLayout&>(p)=matrixShape(p.domain);p.physical_values=actual_values;validateCategoryPlan(p);return p;
+ static_cast<PhysicalCommitmentLayout&>(p)=matrixShape(p.domain,columns);p.physical_values=actual_values;validateCategoryPlan(p);return p;
 }
 void validateCategoryPlan(const Plan&p){
  need(p.category_mode && p.public_cells.empty() && p.segments.size() && p.segments.size()<=5 && !p.packing,"category plan mode/holes/count");
@@ -23,7 +23,7 @@ void validateCategoryPlan(const Plan&p){
   need(logical<=maxDomain-n && actual_values<=maxDomain-s.actual,"category extent overflow");logical+=n;actual_values+=s.actual;
   const auto&r=p.runs[i];need(r.source==i && !r.source_offset && r.count==s.actual && r.physical_offset==s.physical_offset,"category physical mapping");
  }
- auto shape=matrixShape(p.domain);need(p.domain==pow2(logical) && p.logical_values==actual_values && p.physical_values==actual_values && p.physical_domain==shape.physical_domain && p.rows==shape.rows && p.columns==shape.columns,"category global shape");
+ auto shape=matrixShape(p.domain,p.columns);need(p.domain==pow2(logical) && p.logical_values==actual_values && p.physical_values==actual_values && p.physical_domain==shape.physical_domain && p.rows==shape.rows && p.columns==shape.columns,"category global shape");
 }
 void writeCategoryLayout(std::ostream&o,const Public&p){
  validateCategoryPlan(p.plan());const auto&q=p.plan();

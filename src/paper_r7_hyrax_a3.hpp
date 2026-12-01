@@ -14,7 +14,7 @@ inline constexpr std::size_t maxDot=65536;
 inline constexpr const char* trustedR6Suite="R7-MCL-BN254-HYRAX-A3-TRUSTED-R6-ROWMAJOR-BASIS-v2";
 inline constexpr std::size_t maxTrustedR6Dot=4096;
 struct DotWitness {std::vector<Fr>values;Fr blind=0;Hidden evaluation;};
-struct Measurement {std::uint64_t dot_product_calls=0;std::uint64_t guard_payload_bytes=0,core_payload_bytes=0,public_payload_bytes=0;double guard_seconds=0,core_seconds=0;};
+struct Measurement {std::uint64_t dot_product_calls=0;std::uint64_t guard_payload_bytes=0,core_payload_bytes=0,public_payload_bytes=0;double guard_seconds=0,core_seconds=0;std::uint64_t standalone_scalar_muls=0,generator_fold_calls=0,generator_fold_combinations=0;};
 Measurement& measurement();
 class GeneratorView {
 public:
@@ -31,6 +31,7 @@ std::vector<G1> generators(std::size_t);
 std::vector<Fr> verifierWeights(const std::vector<Fr>&challenges,const std::vector<Fr>&inverses);
 void writeOptimizationStats(std::ostream&);
 G1 vectorCommit(const std::vector<Fr>&,const Fr&);
+G1 openingMSM(const G1*,const Fr*,std::size_t);
 // Standard separate-input Schnorr knowledge guard, then PRIVATE literal Fig7–8.
 // Guard is linear communication, not part of the paper's logarithmic core.
 // No offline receipt/registered-input bypass exists in this phase.
