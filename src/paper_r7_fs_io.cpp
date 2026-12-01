@@ -76,6 +76,7 @@ std::string proofSuite(const Binding& b){
  std::string version=baseBindingSuite(b);
  if(b.lasso_public_equality)version+="+lasso-public-equality-v1";
  if(b.virtual_relations)version+="+virtual-relations-v1";
+ if(b.lasso_auth_reuse)version+="+lasso-auth-reuse-v1";
  return version;
 }
 namespace {

@@ -209,6 +209,8 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
 #endif
  masked::ScopedMode lasso_mode(masked::configuredMode());
  const bool public_equality=masked::publicEqualityEnabled();
+ const bool lasso_auth_reuse=masked::authReuseEnabled();
+ need(!lasso_auth_reuse || masked::singleEnabled(),"Lasso authentication reuse requires masked-research-v1");
  need(!public_equality || masked::singleEnabled(),"Lasso public Equality requires masked-research-v1");
  std::cerr<<"SUMCHECK_MODES {\"native_masked\":true,\"lasso_masked\":"<<(masked::singleEnabled()?"true":"false")<<"}\n";
  r1::init();auto started=PhaseClock::now();
@@ -303,8 +305,9 @@ instance.raw(statement_bytes);instance.text(native_masked::suite);if(masked::sin
  };
  fsBinding.lasso_public_equality=public_equality;
  fsBinding.virtual_relations=fs::configuredVirtualRelations();
+ fsBinding.lasso_auth_reuse=lasso_auth_reuse;
  const auto proof_suite=fs::proofSuite(fsBinding);
- if(public_equality || fsBinding.virtual_relations)liveSuite=proof_suite.c_str();
+ if(public_equality || fsBinding.virtual_relations || lasso_auth_reuse)liveSuite=proof_suite.c_str();
 #ifdef R7_COMPLETE_VERIFIER
  fs::FsVerifierIO pipe(argv[2],fsBinding);
 #else

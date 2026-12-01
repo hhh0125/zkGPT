@@ -201,6 +201,7 @@ if(ZKGPT_MASKED_TESTS)
  add_test(NAME r7_masked_input_guards COMMAND r7_masked_tests shape)
  add_test(NAME r7_masked_full_proofs COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/r7_masked_smoke.py $<TARGET_FILE:r7_masked_tests>)
  add_test(NAME r7_protocol_optimization COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/r7_protocol_optimization_tests.py $<TARGET_FILE:r7_masked_tests>)
+ add_test(NAME r7_lasso_auth_reuse COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/r7_lasso_auth_reuse_tests.py $<TARGET_FILE:r7_masked_tests>)
 endif()
 
 if(ZKGPT_KIND01_TESTS)

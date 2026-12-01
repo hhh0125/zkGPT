@@ -32,6 +32,7 @@ struct Binding {
  PublicBinding public_binding=PublicBinding::Full;
  bool lasso_public_equality=false;
  bool virtual_relations=false;
+ bool lasso_auth_reuse=false;
 };
 std::string proofSuite(const Binding&);
 std::string generatorIdentity(const std::vector<G1>& trusted_extra={},bool compact=false);

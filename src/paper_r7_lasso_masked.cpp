@@ -112,10 +112,18 @@ struct Mask {
   return challenge;
  }
  Hidden endpoint(IO&io,const std::vector<Fr>&r,Random*rng){
-  Timer timer(measurement.seconds[5]);perf5::Scope opening(perf5::MaskEndpointOpening);need(r.size()==m,"mask endpoint dimension");std::vector<Fr>weights(padded,Fr(0));weights[0]=Fr(1);
-  for(unsigned j=0;j<m;++j){Fr power=r[j];for(unsigned k=0;k<3;++k){weights[1+3*j+k]=power;power*=r[j];}}
-  auto value=exchangeHidden(io,role+"/endpoint-mask",io.prover()?r1::dot(a,weights):Fr(0),rng);
-  open(io,value,weights,rng,role+"/endpoint-opening");
+  Timer timer(measurement.seconds[5]);perf5::Scope opening(perf5::MaskEndpointOpening);
+  need(r.size()==m,"mask endpoint dimension");
+  Hidden value;
+  if(m==0 && authReuseEnabled()){
+   // The sum already opened this same one-coordinate vector at [1].
+   value=sum;
+  }else{
+   std::vector<Fr>weights(padded,Fr(0));weights[0]=Fr(1);
+   for(unsigned j=0;j<m;++j){Fr power=r[j];for(unsigned k=0;k<3;++k){weights[1+3*j+k]=power;power*=r[j];}}
+   value=exchangeHidden(io,role+"/endpoint-mask",io.prover()?r1::dot(a,weights):Fr(0),rng);
+   open(io,value,weights,rng,role+"/endpoint-opening");
+  }
   auto out=combine(io.session(),role+"/original-terminal",{publicHidden(io,role+"/public-terminal",claim),value},{Fr(1),-rho});
   bindPublic(io,role+"/original-terminal",encode(out.handle));return out;
  }
@@ -131,6 +139,7 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  statement.text(public_equality?"R7-LASSO-MASKED-PRODUCT01-PUBLIC-EQUALITY-v1":"R7-LASSO-MASKED-PRODUCT01-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text("a0,ai1,ai2,ai3;zero-query-padding");statement.text(hyrax_a3::suite);
  for(auto&h:initial){need(h.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(h.handle));}
  if(public_equality)bindEqualityPoint(statement,*equality_point);
+ if(n==1 && authReuseEnabled())statement.text("R7-LASSO-ZERO-MASK-REUSE-v1");
  bindPublic(io,role+"/statement",statement.b);
  std::vector<Fr>alpha{io.coin(role+"/batch-alpha/0"),io.coin(role+"/batch-alpha/1")};
  auto aggregate=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);io.bindReconstructed(role+"/aggregate-initial",encode(aggregate.handle));
@@ -178,6 +187,7 @@ Reduction single(IO&io,std::size_t n,const Hidden&initial,const std::vector<Valu
  Measure measurement{{},role,io.prover()};Writer statement;
  statement.text(public_equality?"R7-LASSO-MASKED-PRODUCT2-PUBLIC-EQUALITY-v1":"R7-LASSO-MASKED-PRODUCT2-HIDDEN-A3-RESEARCH-v1");statement.number(n,8);statement.number(3);statement.text(hyrax_a3::suite);need(initial.handle.session==io.session(),"R7 HiddenScalar session/role identity mismatch");statement.raw(encode(initial.handle));
  if(public_equality)bindEqualityPoint(statement,*public_equality_point);
+ if(n==1 && authReuseEnabled())statement.text("R7-LASSO-ZERO-MASK-REUSE-v1");
  bindPublic(io,role+"/statement",statement.b);
  Mask mask(io,r1::log2exact(n),initial,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(3);std::vector<Fr>point;std::size_t current=n;unsigned round=0;

@@ -190,7 +190,9 @@ void hiddenBatchedProduct(IO&io,std::size_t n,const std::array<Hidden,2>&roots,c
 }
 void hiddenMemory(IO&io,const VectorOracle&a,const VectorOracle&v,const std::vector<Fr>&table,const VectorFactory&factory,Random*rng,const std::string&role,bool prepared){
  perf4::Scope native_scope("Native/Memory",role,a.padded);
- pairShape(a,v);need(!table.empty() && table.size()<=(1u<<20) && !(table.size()&(table.size()-1)),"lookup complete table size");{perf4::Scope scope("Lasso/table-identity",role,table.size());Writer identity;identity.text("R7-HIDDEN-LASSO-v1");identity.text(a.id);identity.text(v.id);identity.number(a.actual,8);identity.number(a.padded,8);identity.number(table.size(),8);r1::Fs tableIdentity("R7-HIDDEN-LASSO-COMPLETE-TABLE-v1");tableIdentity.integer("count",table.size());for(auto&x:table)tableIdentity.scalar("value",x);auto tableDigest=tableIdentity.digest();identity.raw(Bytes(tableDigest.begin(),tableDigest.end()));bindPublic(io,role+"/identity",identity.b);}
+ const bool shared_source=&a==&v;
+ const bool reuse_source=shared_source && masked::authReuseEnabled();
+ pairShape(a,v);need(!table.empty() && table.size()<=(1u<<20) && !(table.size()&(table.size()-1)),"lookup complete table size");{perf4::Scope scope("Lasso/table-identity",role,table.size());Writer identity;identity.text(reuse_source?"R7-HIDDEN-LASSO-SHARED-LEAF-v1":"R7-HIDDEN-LASSO-v1");identity.text(a.id);identity.text(v.id);identity.number(a.actual,8);identity.number(a.padded,8);identity.number(table.size(),8);r1::Fs tableIdentity("R7-HIDDEN-LASSO-COMPLETE-TABLE-v1");tableIdentity.integer("count",table.size());for(auto&x:table)tableIdentity.scalar("value",x);auto tableDigest=tableIdentity.digest();identity.raw(Bytes(tableDigest.begin(),tableDigest.end()));bindPublic(io,role+"/identity",identity.b);}
  std::shared_ptr<std::vector<Fr>>readValues,finalValues;if(io.prover() && !prepared){readValues=std::make_shared<std::vector<Fr>>(a.padded);finalValues=std::make_shared<std::vector<Fr>>(table.size());std::vector<std::size_t>counts(table.size(),0);for(std::size_t i=0;i<a.padded;++i){auto j=integer(a.value(i),table.size());readValues->at(i)=Fr(counts[j]++);}for(std::size_t j=0;j<table.size();++j)finalValues->at(j)=Fr(counts[j]);}
  auto read=factory(io,role+"/read",a.padded,a.padded,privateValues(io,readValues));auto final=factory(io,role+"/final",table.size(),table.size(),privateValues(io,finalValues));readValues.reset();finalValues.reset();
  auto g=io.coin(role+"/gamma"),tau=io.coin(role+"/tau");Fr g2;{perf4::Scope setup("Native/Fingerprint-setup",role,1);g2=g*g;}
@@ -205,7 +207,7 @@ void hiddenMemory(IO&io,const VectorOracle&a,const VectorOracle&v,const std::vec
   {perf5::Scope allocate(perf5::TreeAllocInit);base_leaves=std::make_shared<std::vector<Fr>>(a.padded);}
   perf5::Scope prepare_roots(perf5::FingerprintRoot);
   auto& workers=detail::nativeWorkers();
-  if(&a==&v){
+  if(shared_source){
    const Fr scale=g2+g;
    paired_roots=detail::productFingerprintPair(*base_leaves,[&](std::size_t i){
     return scale*privateEntry(a,i)+privateEntry(read,i)-tau;
@@ -240,19 +242,30 @@ void hiddenMemory(IO&io,const VectorOracle&a,const VectorOracle&v,const std::vec
   std::array<Fr,3> values{Fr(0),Fr(0),Fr(0)};
   if(live.prover()){
    const auto weights=evaluateWeights(point);
-   if(&a==&v){
+   if(shared_source){
     const auto dots=evaluateLeaves<2>({&a,&read},weights);
     values={dots[0],dots[0],dots[1]};
    }else values=evaluateLeaves<3>({&a,&v,&read},weights);
   }
-  auto aa=authenticateEvaluation(live,a,point,values[0],random,name+"/address");
-  auto vv=authenticateEvaluation(live,v,point,values[1],random,name+"/value");
-  auto c=authenticateEvaluation(live,read,point,values[2],random,name+"/read");
-  std::vector<Hidden>w{leaf[0],leaf[1],aa,vv,c,known(live,name+"/write-offset",Fr(1)-tau),known(live,name+"/read-offset",-tau)};
-  Relations relation;relation.role=name+"/fingerprints";for(auto&h:w)relation.handles.push_back(h.handle);
-  relation.linear={{Fr(1),Fr(0),-g2,-g,Fr(-1),Fr(-1),Fr(0)},
-                   {Fr(0),Fr(1),-g2,-g,Fr(-1),Fr(0),Fr(-1)}};
-  sigma(live,relation,live.prover()?&w:nullptr,random);
+  std::vector<Hidden> witnesses{leaf[0],leaf[1],
+   authenticateEvaluation(live,a,point,values[0],random,name+"/address")};
+  if(!reuse_source)witnesses.push_back(authenticateEvaluation(live,v,point,values[1],random,name+"/value"));
+  witnesses.push_back(authenticateEvaluation(live,read,point,values[2],random,name+"/read"));
+  witnesses.push_back(known(live,name+"/write-offset",Fr(1)-tau));
+  witnesses.push_back(known(live,name+"/read-offset",-tau));
+
+  Relations relation;
+  relation.role=name+"/fingerprints";
+  for(const auto& witness:witnesses)relation.handles.push_back(witness.handle);
+  if(reuse_source){
+   const auto source_coefficient=-(g2+g);
+   relation.linear={{Fr(1),Fr(0),source_coefficient,Fr(-1),Fr(-1),Fr(0)},
+                    {Fr(0),Fr(1),source_coefficient,Fr(-1),Fr(0),Fr(-1)}};
+  }else{
+   relation.linear={{Fr(1),Fr(0),-g2,-g,Fr(-1),Fr(-1),Fr(0)},
+                    {Fr(0),Fr(1),-g2,-g,Fr(-1),Fr(0),Fr(-1)}};
+  }
+  sigma(live,relation,live.prover()?&witnesses:nullptr,random);
   // One authenticated source query supports BOTH original leaf obligations.
   for(unsigned b=0;b<2;++b)for(const auto*source:{"address","value","read"})evidence(live,role+"/product/"+std::to_string(b)+"/leaf/"+source);
  };

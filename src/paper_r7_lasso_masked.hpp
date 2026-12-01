@@ -21,6 +21,15 @@ inline bool publicEqualityEnabled(){
  }();
  return enabled;
 }
+inline bool authReuseEnabled(){
+ static const bool enabled=[]{
+  const auto* option=std::getenv("ZKGPT_LASSO_AUTH_REUSE");
+  const std::string_view mode=option?option:"baseline";
+  crypto::need(mode=="baseline" || mode=="zero-and-alias-v1","unknown Lasso authentication reuse version");
+  return mode=="zero-and-alias-v1";
+ }();
+ return enabled;
+}
 class ScopedMode {
  Mode previous_;
  public:explicit ScopedMode(Mode m):previous_(active){active=m;}

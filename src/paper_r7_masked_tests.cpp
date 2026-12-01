@@ -169,7 +169,8 @@ struct Fixture {
    Value vv=io.prover()?Value([actual](std::size_t i){return Fr(i<actual?3*(i%4):0);}):Value{};
    auto v=oracle(io,"fixture/value",actual,n,vv,rng);
    hiddenMemory(io,a,v,{Fr(0),Fr(3),Fr(6),Fr(9)},factory,rng,"fixture/memory");
-  }else if(kind=="range")hiddenRange(io,a,2,factory,rng,"fixture/range");
+  }else if(kind=="memory-alias")hiddenMemory(io,a,a,{Fr(0),Fr(1),Fr(2),Fr(3)},factory,rng,"fixture/memory");
+  else if(kind=="range")hiddenRange(io,a,2,factory,rng,"fixture/range");
   else if(kind=="exp"){
    Value ev=io.prover()?Value([actual](std::size_t i){return Fr(i<actual?r1::expValue(i%4):0);}):Value{};
    auto v=oracle(io,"fixture/exp",actual,n,ev,rng);
@@ -190,6 +191,7 @@ int main(int argc,char**argv){
   fs::Binding binding{"Unit","LASSO-MASKED-RESEARCH-v1/"+kind+"/"+mode,fs::generatorIdentity(),Bytes{}};
   binding.lasso_public_equality=masked::publicEqualityEnabled();
   binding.virtual_relations=fs::configuredVirtualRelations();
+  binding.lasso_auth_reuse=masked::authReuseEnabled();
   Writer instance;instance.text(kind);instance.text(mode);instance.number(n,8);instance.number(actual,8);binding.public_instance=instance.b;
   Fixture fixture;fixture.fault=fault;
   OSRandom rng;std::unique_ptr<fs::FsIO>wire;
