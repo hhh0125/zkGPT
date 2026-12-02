@@ -1,3 +1,4 @@
+#include "thread_joiner.hpp"
 //
 // Created by 69029 on 3/16/2021.
 //
@@ -752,7 +753,10 @@ void neuralNetwork::create(prover &pr, bool merge, WitnessTimings *timings)
     // writeInput0SegmentMap();
     // writeScalarDumpFiles();
     
-    pr.C.initSubset(r6Metadata());
+    const bool sparse_subset=r6Metadata();
+    // Sparse maps are temporary per layer. Bound simultaneous allocations.
+    const auto subset_workers=sparse_subset?std::min<std::size_t>(4,zkgpt::workerThreadCount()):1;
+    pr.C.initSubset(sparse_subset,subset_workers);
     measure(&WitnessTimings::finalize);
 
     circuit_build_timer.stop();

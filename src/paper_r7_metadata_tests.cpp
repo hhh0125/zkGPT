@@ -2,11 +2,98 @@
 #include "paper_r1_wire.hpp"
 #include "paper_r7_oneblock_plan.hpp"
 #include "paper_r2_r5b_trust.hpp"
+#include "gkr_protocol.hpp"
 #include <iostream>
+#include <limits>
 #include <sstream>
 using namespace zkgpt;
 int main(int argc,char**argv){try{
  r1::init();
+ if(argc==2 && std::string_view(argv[1])=="public-subset"){
+  layeredCircuit fixture;
+  fixture.init(0,7);
+  for(auto& layer:fixture.circuit){
+   layer.ty=layerType::ADD_BIAS;
+   layer.size=8;
+   layer.bit_length=3;
+   layer.need_phase2=true;
+  }
+  fixture.circuit[0].ty=layerType::INPUT;
+  fixture.circuit[0].size=64;
+  fixture.circuit[0].bit_length=6;
+  for(std::size_t i=1;i<fixture.circuit.size();++i){
+   auto& layer=fixture.circuit[i];
+   layer.uni_gates.emplace_back(0,11,0,1);
+   layer.uni_gates.emplace_back(1,3,0,-1);
+   layer.uni_gates.emplace_back(2,5,0,1);
+   layer.bin_gates.emplace_back(3,11,23,2,0);
+   layer.bin_gates.emplace_back(4,7,19,1,0);
+   layer.bin_gates.emplace_back(5,2,23,1,2);
+   layer.bin_gates.emplace_back(6,4,1,1,3);
+  }
+  auto serial=fixture;
+  auto parallel=fixture;
+  auto dense=fixture;
+  dense.initSubset(false,4);
+  serial.initSubset(true);
+  parallel.initSubset(true,4);
+  const auto serial_fingerprint=fingerprintCircuit(serial);
+  r1::require(serial_fingerprint==fingerprintCircuit(parallel),"worker count changed circuit wiring");
+  r1::require(serial_fingerprint==fingerprintCircuit(dense),"dense and sparse remapping differ");
+  for(std::size_t i=1;i<parallel.circuit.size();++i){
+   const auto& layer=parallel.circuit[i];
+   if(i==1){
+    r1::require(layer.ori_id_u==std::vector<u32>{11,3,5,7,2,4} &&
+                layer.ori_id_v==std::vector<u32>{23,19,1},
+                "first-layer predecessor inputs must join the master subset");
+    r1::require(layer.bin_gates[2].u==4 && layer.bin_gates[2].v==0 &&
+                layer.bin_gates[3].u==5 && layer.bin_gates[3].v==2,
+                "first-layer predecessor gate indices did not remap");
+   }else{
+    r1::require(layer.ori_id_u==std::vector<u32>{11,3,5,7} &&
+                layer.ori_id_v==std::vector<u32>{23,19},
+                "parallel sparse subset changed first encounter order");
+    r1::require(layer.bin_gates[2].u==2 && layer.bin_gates[2].v==0 &&
+                layer.bin_gates[3].u==4 && layer.bin_gates[3].v==1,
+                "parallel sparse subset changed previous-layer inputs");
+   }
+   r1::require(layer.ori_id_u.capacity()==serial.circuit[i].ori_id_u.capacity() &&
+               layer.ori_id_v.capacity()==serial.circuit[i].ori_id_v.capacity(),
+               "parallel sparse subset changed native plan capacity metadata");
+  }
+  // Sparse high coordinates, repeated lookups and rehashes must preserve
+  // numbering across growth. A dense table would be impractical here.
+  layeredCircuit growing;
+  growing.init(0,2);
+  auto& master=growing.circuit[0];
+  master.ty=layerType::INPUT;
+  master.size=std::numeric_limits<u32>::max();
+  master.bit_length=32;
+  auto& layer=growing.circuit[1];
+  layer.ty=layerType::ADD_BIAS;
+  layer.size=512;
+  layer.bit_length=9;
+  for(u32 i=0;i<128;++i){
+   const auto coordinate=master.size-1-i*65537;
+   layer.uni_gates.emplace_back(2*i,coordinate,0,1);
+   layer.uni_gates.emplace_back(2*i+1,master.size-1,0,1);
+  }
+  for(u32 i=0;i<128;++i)
+   layer.uni_gates.emplace_back(256+i,master.size-1-(127-i)*65537,0,1);
+  growing.initSubset(true);
+  r1::require(layer.size_u[0]==128,"large sparse subset did not deduplicate coordinates");
+  for(u32 i=0;i<128;++i)
+   r1::require(layer.ori_id_u[i]==master.size-1-i*65537 &&
+               layer.uni_gates[2*i].u==i && layer.uni_gates[2*i+1].u==0 && layer.uni_gates[256+i].u==127-i,
+               "sparse table growth changed existing indices");
+  auto malformed=fixture;
+  malformed.circuit[4].uni_gates.emplace_back(7,64,0,1);
+  bool rejected=false;
+  try{malformed.initSubset(true,4);}catch(const std::out_of_range&){rejected=true;}
+  r1::require(rejected,"worker did not propagate invalid master index");
+  std::cout<<"PASS deterministic sparse subset and worker exception propagation"<<'\n';
+  return 0;
+ }
  if(argc==2 && std::string_view(argv[1])=="plan-digest"){
   const auto artifacts=r7::buildR6PublicArtifacts(1);
   std::ostringstream serialized;

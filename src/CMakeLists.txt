@@ -211,6 +211,7 @@ if(ZKGPT_KIND01_TESTS)
  target_link_options(r7_metadata_tests PRIVATE -Wl,--gc-sections)
  add_test(NAME r7_incremental_metadata COMMAND r7_metadata_tests)
  add_test(NAME r7_native_plan_digest COMMAND r7_metadata_tests plan-digest)
+ add_test(NAME r7_public_sparse_subset COMMAND r7_metadata_tests public-subset)
 endif()
 
 option(ZKGPT_NATIVE_MASKED_TESTS "Build Native GKR masking research tests" OFF)
