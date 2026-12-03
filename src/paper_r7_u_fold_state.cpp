@@ -65,8 +65,9 @@ void shape(InputSpan s,std::size_t padded,bool callbacks){need(s.padded==padded 
 struct FoldedU::Impl {
  struct Root {InputSpan original;FrBuffer values;bool seen=false;};
  std::size_t n;unsigned bits=0;bool enabled=true,failed=false,consuming=false,ready=false;
+ const bool defer_first_fold;
  std::string session;detail::ValidatedLayout layout;std::vector<Root>roots;std::vector<Fr>point;UFoldMetrics m;
- Impl(const detail::ValidatedLayout&fixed,const Inputs&input,const std::string&id):n(fixed.domain()),session(id),layout(fixed){
+ Impl(const detail::ValidatedLayout&fixed,const Inputs&input,const std::string&id,bool defer):n(fixed.domain()),defer_first_fold(defer),session(id),layout(fixed){
   const auto&s=layout.segments();need(input && !id.empty() && id.size()<=4096,"U constructor bounds");for(auto width=n;width>1;width/=2)++bits;
   roots.resize(s.size());point.reserve(bits);
   for(std::size_t k=0;k<s.size();++k){auto original=input(k);shape(original,s[k].padded,true);
@@ -77,11 +78,11 @@ struct FoldedU::Impl {
  }
  void check(const std::string&id,const std::vector<Fr>*prefix=nullptr)const{need(enabled && !failed && id==session && (!prefix || *prefix==point),"PERF4 U session/prefix/failed state");}
 };
-FoldedU::FoldedU(std::size_t n,const std::vector<Segment>&s,const Inputs&i,const std::string&id):FoldedU(detail::ValidatedLayout(n,s),i,id){}
-FoldedU::FoldedU(const detail::ValidatedLayout&fixed,const Inputs&i,const std::string&id):p_(std::make_unique<Impl>(fixed,i,id)){}
+FoldedU::FoldedU(std::size_t n,const std::vector<Segment>&s,const Inputs&i,const std::string&id,bool defer):FoldedU(detail::ValidatedLayout(n,s),i,id,defer){}
+FoldedU::FoldedU(const detail::ValidatedLayout&fixed,const Inputs&i,const std::string&id,bool defer):p_(std::make_unique<Impl>(fixed,i,id,defer)){}
 FoldedU::~FoldedU()=default;
 bool FoldedU::enabled()const{return p_->enabled && !p_->failed;}
-bool FoldedU::cached()const{return enabled() && !p_->point.empty();}
+bool FoldedU::cached()const{return enabled() && p_->m.roots_materialized!=0;}
 std::size_t FoldedU::domain()const{return p_->n;}
 void FoldedU::beginRound(const std::string&id,const std::vector<Fr>&prefix,const std::vector<Segment>&s){try{
  const auto&fixed=p_->layout.segments();
@@ -105,49 +106,70 @@ void FoldedU::advance(const std::string&id,const Fr&challenge,const Inputs&origi
   p_->check(id);need(p_->ready && !p_->consuming && p_->point.size()<p_->bits && challenge.isValid() && original,"PERF4 U advancement order/challenge");
   // Validate all descriptors before any allocation or mutation.
   for(std::size_t k=0;k<p_->roots.size();++k)need(same(original(k),p_->roots[k].original),"PERF4 U original span changed before advance");
-  const bool materializing=p_->point.empty(),parallel=workers && workers->count()>1;
+  if(p_->defer_first_fold && p_->bits>1 && p_->point.empty()){
+   // Keep the first challenge only. The next polynomial contracts original
+   // U tiles on demand, then two challenges materialize a quarter-size state.
+   p_->point.push_back(challenge);
+   p_->ready=false;
+   ++p_->m.advances;
+   timing();
+   if(crypto::opt2MetricsEnabled())
+    std::cerr<<"R8_U_FOLD_DEFERRED {\"round\":0,\"live_bytes\":0}\n";
+   return;
+  }
+  const bool materializing=!cached(),parallel=workers && workers->count()>1;
   const auto released_before=p_->m.unmapped_tail_bytes;
   const auto original_before=p_->m.original_read_coordinates;
   std::vector<std::size_t> counts;
   if(parallel)counts.resize(p_->roots.size());
   if(materializing){
-   struct WindowTask {const Fr*source;Fr*output;std::size_t pairs;};
-   std::vector<WindowTask>windows;
-   constexpr std::size_t maximum_pending_windows=4096;
-   auto foldWindow=[&](const Fr*source,Fr*output,std::size_t first,std::size_t end){
-    for(auto j=first;j<end;++j){
-     const auto&left=source[2*j];const auto&right=source[2*j+1];
-     output[j]=left+challenge*(right-left);
-    }
+   const std::size_t max_stride=p_->point.empty()?2:4;
+   const Fr& first_challenge=p_->point.empty()?challenge:p_->point.front();
+   const auto contract=[&](const auto& read,std::size_t i,std::size_t stride)->Fr{
+    Fr low=read(i);
+    if(stride==1)return low;
+    low+=first_challenge*(read(i+1)-low);
+    if(stride==2)return low;
+    const Fr high=read(i+2);
+    return low+challenge*(high+first_challenge*(read(i+3)-high)-low);
    };
-   auto flushWindows=[&]{
-    std::vector<std::size_t>lengths;
+   struct WindowTask {const Fr* source;Fr* output;std::size_t count,stride;};
+   std::vector<WindowTask> windows;
+   constexpr std::size_t maximum_pending_windows=4096;
+   const auto foldWindow=[&](const Fr* source,Fr* output,std::size_t first,std::size_t end,std::size_t stride){
+    auto read=[&](std::size_t j)->const Fr&{return source[j];};
+    for(auto j=first;j<end;++j)output[j]=contract(read,stride*j,stride);
+   };
+   const auto flushWindows=[&]{
+    std::vector<std::size_t> lengths;
     lengths.reserve(windows.size());
-    for(const auto&window:windows)lengths.push_back(window.pairs);
+    for(const auto& window:windows)lengths.push_back(window.count);
     p_->m.parallel_materialization_jobs+=detail::foldRanges(lengths,0,std::numeric_limits<std::size_t>::max(),*workers,false,
        [&](std::size_t k,std::size_t first,std::size_t end){
-        const auto&window=windows[k];
-        foldWindow(window.source,window.output,first,end);
+        const auto& window=windows[k];
+        foldWindow(window.source,window.output,first,end,window.stride);
        });
     windows.clear();
    };
-   // For direct spans, fold complete pairs without a padding test or callback
-   // in the inner loop. The partial pair and padded suffix still use zeros.
-   auto direct=[&](std::size_t k,std::size_t first,std::size_t end){
-    auto&root=p_->roots[k];const auto&source=root.original;
-    auto*out=root.values.data();
-    if(source.padded==1){out[0]=source.stored?source.data[0]:Fr(0);return;}
-    const auto full_end=std::min(end,source.stored/2);
-    if(first<full_end){foldWindow(source.data,out,first,full_end);first=full_end;}
-    if(first<end && 2*first<source.stored){const auto&left=source.data[2*first];out[first++]=left+challenge*(Fr(0)-left);}
-    const Fr zero(0);
-    for(;first<end;++first)out[first]=zero+challenge*(zero-zero);
+   const auto direct=[&](std::size_t k,std::size_t first,std::size_t end){
+    auto& root=p_->roots[k];
+    const auto& source=root.original;
+    const auto stride=std::min(max_stride,source.padded);
+    auto* out=root.values.data();
+    const auto full_end=std::min(end,source.stored/stride);
+    if(first<full_end){foldWindow(source.data,out,first,full_end,stride);first=full_end;}
+    if(first<end && stride*first<source.stored){
+     auto read=[&](std::size_t j){return j<source.stored?source.data[j]:Fr(0);};
+     out[first]=contract(read,stride*first,stride);
+     ++first;
+    }
+    for(;first<end;++first)out[first]=Fr(0);
    };
    for(std::size_t k=0;k<p_->roots.size();++k){
     auto&root=p_->roots[k];
     const auto source=original(k);
     need(same(source,root.original),"R8 U materialization storage drift");
-    const auto n=source.padded,count=std::max<std::size_t>(1,n/2);
+    const auto n=source.padded,stride=std::min(max_stride,n),count=n/stride;
     auto map_start=Clock::now();
     root.values=FrBuffer(count);
     p_->m.mmap_allocation_seconds+=seconds(map_start);
@@ -171,45 +193,42 @@ void FoldedU::advance(const std::string&id,const Fr&challenge,const Inputs&origi
       if(n==1)root.values[0]=read(0);
       else for(std::size_t first=0;first<count;){
        auto end=first+std::min<std::size_t>(4096,count-first);
-       if(workers && source.window && 2*first<source.stored){
+       if(workers && source.window && stride*first<source.stored){
         const bool defer=parallel && source.stable_windows;
-        const auto maximum=defer?source.stored-2*first:std::min(2*(end-first),source.stored-2*first);
-        const auto window=source.window(2*first,maximum);
+        const auto maximum=defer?source.stored-stride*first:std::min(stride*(end-first),source.stored-stride*first);
+        const auto window=source.window(stride*first,maximum);
         need(window.count && window.count<=maximum,"U materialization source window bounds");
-        const auto pairs=window.count/2;
-        if(window.data && pairs){
+        const auto complete=window.count/stride;
+        if(window.data && complete){
          if(defer){
-          windows.push_back({window.data,root.values.data()+first,pairs});
-          p_->m.parallel_window_coordinates+=2*pairs;
+          windows.push_back({window.data,root.values.data()+first,complete,stride});
+          p_->m.parallel_window_coordinates+=stride*complete;
           if(windows.size()==maximum_pending_windows)flushWindows();
-         }else foldWindow(window.data,root.values.data()+first,0,pairs);
-         first+=pairs;
+         }else foldWindow(window.data,root.values.data()+first,0,complete,stride);
+         first+=complete;
          continue;
         }
-        end=first+std::min(end-first,std::max<std::size_t>(1,pairs));
+        end=first+std::min(end-first,std::max<std::size_t>(1,complete));
        }
-       for(std::size_t j=first;j<end;++j){
-        auto left=read(2*j),right=read(2*j+1);
-        root.values[j]=left+challenge*(right-left);
-       }
+       for(std::size_t j=first;j<end;++j)root.values[j]=contract(read,stride*j,stride);
        first=end;
       }
       p_->m.original_callback_coordinates+=callback_coordinates;
      }
      p_->m.fold_arithmetic_wall_seconds+=seconds(arithmetic_start);
     }
-    if(n>1){p_->m.fold_input_coordinates+=n;p_->m.multiplications+=count;p_->m.additions+=n;}
+    if(n>1){p_->m.fold_input_coordinates+=n;p_->m.multiplications+=n-count;p_->m.additions+=2*(n-count);}
     
     p_->m.original_read_coordinates+=source.stored;
     p_->m.fold_write_coordinates+=count;
    }
    if(parallel){
     auto arithmetic_start=Clock::now();
-    for(const auto&window:windows)counts.push_back(window.pairs);
+    for(const auto&window:windows)counts.push_back(window.count);
     auto run=[&](std::size_t k,std::size_t first,std::size_t end){
      if(k<p_->roots.size()){direct(k,first,end);return;}
      const auto&window=windows[k-p_->roots.size()];
-     foldWindow(window.source,window.output,first,end);
+     foldWindow(window.source,window.output,first,end,window.stride);
     };
     const auto jobs=detail::foldRanges(counts,0,std::numeric_limits<std::size_t>::max(),*workers,false,run);
     p_->m.fold_arithmetic_wall_seconds+=seconds(arithmetic_start);

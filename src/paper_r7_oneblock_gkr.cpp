@@ -39,13 +39,8 @@ std::vector<Fr> beta(unsigned count,const std::vector<Fr>&point,const Fr&scale){
  return out;
 }
 
-// Frozen prover exposes no setter for both current output points. A local
-// four-layer arithmetic view provides it without touching frozen source:
-// 0=borrowed Master, 1=borrowed preceding values, 2=real public layer,
-// 3=empty-gate seed. Its public Update/Finalize calls store the V's already
-// selected coordinates in the private point arrays before entering layer 2.
-// No seed data or challenge comes from a prover message. Only this layer's
-// public wiring is copied; all field witness storage is borrowed via swap.
+// Layer 2 uses the verifier's selected output points directly. Its source
+// values are borrowed from Master (0) and the optional predecessor (1).
 class SqueezedLayerOracle {
  std::vector<Fr>& master_;std::vector<Fr>* parent_;::prover oracle_;
  public:
@@ -53,7 +48,7 @@ class SqueezedLayerOracle {
                       std::vector<Fr>&masterValues,std::vector<Fr>*parentValues,layer* ownedWiring)
   :master_(masterValues),parent_(parentValues){
   need(bool(parent)==bool(parent_),"GKR arithmetic predecessor layout");
-  oracle_.C.init(0,4);oracle_.val.resize(4);
+  oracle_.C.init(0,3);oracle_.val.resize(3);
   oracle_.C.circuit[0]=master;
   if(parent){
    auto&previous=oracle_.C.circuit[1];
@@ -61,26 +56,14 @@ class SqueezedLayerOracle {
   }
   if(ownedWiring)oracle_.C.circuit[2]=std::move(*ownedWiring);
   else oracle_.C.circuit[2]=current;
-  auto&seed=oracle_.C.circuit[3];seed.ty=layerType::PLACE_HOLDER;seed.size=seed.zero_start_id=1;seed.bit_length=0;
   oracle_.val[0].swap(master_);if(parent_)oracle_.val[1].swap(*parent_);
  }
  SqueezedLayerOracle(const SqueezedLayerOracle&)=delete;
  ~SqueezedLayerOracle(){oracle_.val[0].swap(master_);if(parent_)oracle_.val[1].swap(*parent_);}
  ::prover&start(const std::vector<Fr>&g0,const std::vector<Fr>&g1,const Fr&alpha,const Fr&weight_beta){
-  need(!g0.empty() && g0.size()<=24 && g1.size()<=24,"Oneblock GKR seed point dimensions");
-  auto&seed=oracle_.C.circuit[3];seed.bit_length_u[0]=i8(g0.size());seed.max_bl_u=i8(g0.size());
-  seed.bit_length_v[0]=g1.empty()?-1:i8(g1.size());seed.max_bl_v=g1.empty()?0:i8(g1.size());seed.need_phase2=!g1.empty();
-  std::vector<Fr>unused;
-  oracle_.init();oracle_.sumcheckInitAll(unused.begin());oracle_.sumcheckInit(Fr(0),Fr(0));
-  oracle_.sumcheckInitPhase1(Fr(1));Fr last=0,a,b;
-  for(auto&r:g0){oracle_.sumcheckUpdate1(last);last=r;}
-  oracle_.sumcheckFinalize1(last,a,b);
-  if(!g1.empty()){
-   oracle_.sumcheckInitPhase2();last=0;
-   for(auto&r:g1){oracle_.sumcheckUpdate2(last);last=r;}
-   oracle_.sumcheckFinalize2(last,a,b);
-  }
-  oracle_.sumcheckInit(alpha,weight_beta);return oracle_;
+  oracle_.init();
+  oracle_.sumcheckInitFromOutputPoints(g0,g1,alpha,weight_beta);
+  return oracle_;
  }
 };
 

@@ -131,13 +131,14 @@ polynomial::Cubic<Fr> singleProductCoefficients(std::size_t width,const Load& lo
 
 template<class Load>
 polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& load,const std::array<Fr,2>& alpha,
-                                               const Fr* rho,NativeWorkers& workers,const Fr& equality_prefix=Fr(1)){
+                                               const Fr* rho,NativeWorkers& workers,const Fr& equality_prefix=Fr(1),
+                                               bool compact_equality=false){
  if(rho && optimizedLassoKernel()){
   // Accumulate the evaluations at 0 and 1 and the leading coefficient.
   // Interpolation is linear, so the two subtractions per child and pair
   // can be deferred until after the sum and the Product01 blend.
   const auto sums=reduceProductPairs<6>(width/2,workers,[&](auto& sum,std::size_t i){
-   const Fr shared=load(0,i)+load(0,i+1);
+   const Fr shared=compact_equality?load(0,i/2):load(0,i)+load(0,i+1);
    for(unsigned b=0;b<2;++b){
     const auto k=1+2*b;
     const Fr a=load(k,i),a1=load(k,i+1),b0=load(k+1,i),b1=load(k+1,i+1);
@@ -145,7 +146,7 @@ polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& loa
     sum[3*b+1]+=shared*(a1*b1);
     sum[3*b+2]+=shared*((a1-a)*(b1-b0));
    }
-  },12,11,14,9,product_polynomial_minimum);
+  },12,compact_equality?10:11,14,9,product_polynomial_minimum);
   const polynomial::Quadratic<Fr> left{sums[0],sums[1],sums[2]},right{sums[3],sums[4],sums[5]};
   auto blended=polynomial::blend(left,right,alpha);
   blended[1]-=blended[0];
@@ -155,13 +156,13 @@ polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& loa
  }
  if(rho){
   const auto sums=reduceProductPairs<6>(width/2,workers,[&](auto& sum,std::size_t i){
-   const Fr shared=load(0,i)+load(0,i+1);
+   const Fr shared=compact_equality?load(0,i/2):load(0,i)+load(0,i+1);
    for(unsigned b=0;b<2;++b){
     const auto k=1+2*b;
     const auto child=polynomial::quadratic(load(k,i),load(k,i+1),load(k+1,i),load(k+1,i+1));
     for(unsigned j=0;j<3;++j)sum[3*b+j]+=shared*child[j];
    }
-  },12,15,14,7,product_polynomial_minimum);
+  },12,compact_equality?14:15,14,7,product_polynomial_minimum);
   const polynomial::Quadratic<Fr> left{sums[0],sums[1],sums[2]},right{sums[3],sums[4],sums[5]};
   const Fr constant=Fr(1)-*rho;
   return polynomial::convolve(polynomial::blend(left,right,alpha),
@@ -197,16 +198,18 @@ unsigned productFoldRanges(std::size_t factors,std::size_t begin,std::size_t end
 
 template<class Load>
 void foldNativeProduct(std::size_t width,const Fr& challenge,std::vector<std::vector<Fr>>& folded,
-                       bool first,const Load& load,NativeWorkers& workers,bool sum_first_factor=false){
+                       bool first,const Load& load,NativeWorkers& workers,bool sum_first_factor=false,
+                       bool compact_equality=false){
  const auto next=width/2;
  const auto factors=folded.size();
  std::size_t jobs=0;
  if(!next || !factors)return;
  if(first){
-  for(auto& factor:folded)factor.resize(next);
+  for(std::size_t k=0;k<factors;++k)folded[k].resize(compact_equality && k==0?next/2:next);
   const auto count=productFoldRanges(factors,0,next,workers,product_first_fold_minimum,perf5::Kernel::FirstFold,
    [&](std::size_t k,std::size_t begin,std::size_t end){
     if(sum_first_factor && k==0){
+     if(compact_equality)end=std::min(end,next/2);
      for(auto j=begin;j<end;++j)folded[k][j]=load(k,2*j)+load(k,2*j+1);
     }else for(auto j=begin;j<end;++j){
      const Fr x=load(k,2*j);
@@ -218,6 +221,7 @@ void foldNativeProduct(std::size_t width,const Fr& challenge,std::vector<std::ve
   const auto fold=[&](std::size_t k,std::size_t begin,std::size_t end){
    auto* values=folded[k].data();
    if(sum_first_factor && k==0){
+    if(compact_equality)end=std::min(end,next/2);
     for(auto j=begin;j<end;++j)values[j]=values[2*j]+values[2*j+1];
    }else for(auto j=begin;j<end;++j)values[j]=values[2*j]+challenge*(values[2*j+1]-values[2*j]);
   };
@@ -239,13 +243,13 @@ void foldNativeProduct(std::size_t width,const Fr& challenge,std::vector<std::ve
      if(count>1)jobs+=count;
     });
   }
-  for(auto& factor:folded)factor.resize(next);
+  for(std::size_t k=0;k<factors;++k)folded[k].resize(compact_equality && k==0?next/2:next);
  }
  if(auto* metrics=perf5::context){
   metrics->parallel_fold_jobs+=jobs;
   const auto ordinary=factors-(sum_first_factor?1:0);
   metrics->fold_mul+=ordinary*next;
-  metrics->fold_add+=(factors+ordinary)*next;
+  metrics->fold_add+=(factors+ordinary)*next-(compact_equality?next-next/2:0);
  }
 }
 
@@ -325,21 +329,16 @@ std::array<Fr,2> productFinalRoots(const std::vector<Fr>& table,std::vector<Fr>*
  return products;
 }
 
-inline unsigned productPairedLeaves(const std::vector<Fr>& read,std::vector<Fr>& write,
-                                    Fr* write_parent,Fr* read_parent,NativeWorkers& workers){
+inline unsigned productPairedParents(const std::vector<Fr>& read,Fr* write_parent,
+                                     Fr* read_parent,NativeWorkers& workers){
  const Fr one=1;
- if(!write_parent){
-  for(std::size_t i=0;i<read.size();++i)write[i]=read[i]+one;
-  return 1;
- }
  return productRanges(read.size()/2,workers,product_tree_minimum,perf5::Kernel::PairedLeafParent,
    [&](std::size_t,std::size_t first,std::size_t last){
     for(auto j=first;j<last;++j){
      const Fr a=read[2*j],b=read[2*j+1];
-     const Fr wa=a+one,wb=b+one;
-     write[2*j]=wa;write[2*j+1]=wb;
-     write_parent[j]=wa*wb;
-     read_parent[j]=a*b;
+     const Fr product=a*b;
+     read_parent[j]=product;
+     write_parent[j]=product+a+b+one;
     }
    });
 }
@@ -348,13 +347,66 @@ inline Fr readProductInput(const ProductInputs& input,unsigned k,std::size_t i){
  return k?input.children[2*i+k-1]:input.equality[i];
 }
 
-inline Fr readProductInput(const std::array<ProductInputs,2>& input,unsigned k,std::size_t i){
- return k?input[(k-1)/2].children[2*i+(k-1)%2]:input[0].equality[i];
+inline Fr readProductInput(const ProductPairInputs& input,unsigned k,std::size_t i){
+ if(!k)return input.equality[i];
+ const auto index=2*i+(k-1)%2;
+ if(k>2)return input.read[index];
+ return input.write?(*input.write)[index]:input.read[index]+Fr(1);
+}
+
+inline bool shiftedLeaves(const ProductPairInputs* input){return input && !input->write;}
+
+// Storage for paired leaves is [equality, read-left, read-right]. Folding an
+// affine function preserves its unit offset, even at challenges zero or one.
+inline Fr productEndpoint(std::size_t n,unsigned k,const std::vector<Value>& factors,
+    const std::vector<std::vector<Fr>>& folded,const ProductPairInputs* inputs,
+    const std::vector<Fr>* equality_point,const Fr& equality_prefix){
+ if(n==1)return factors[k](0);
+ if(k==0 && equality_point)return equality_prefix;
+ if(k && shiftedLeaves(inputs)){
+  const auto& read=folded[1+(k-1)%2][0];
+  return k<=2?read+Fr(1):read;
+ }
+ return folded[k][0];
+}
+
+template<class Load>
+polynomial::Cubic<Fr> shiftedLeafCoefficients(std::size_t width,const Load& load,
+    const std::array<Fr,2>& alpha,const Fr& rho,NativeWorkers& workers,
+    const Fr& equality_prefix,bool compact){
+ // For read children L,R the blended product is
+ // (alpha_write + alpha_read) LR + alpha_write (L + R + 1).
+ // Accumulate at 0 and 1 and the leading coefficient of LR. The offset
+ // contributes a linear polynomial, so only two more sums are needed.
+ const Fr one=1;
+ const auto sums=reduceProductPairs<5>(width/2,workers,[&](auto& sum,std::size_t i){
+  const Fr weight=compact?load(0,i/2):load(0,i)+load(0,i+1);
+  const Fr l=load(1,i),r=load(2,i),l1=load(1,i+1),r1=load(2,i+1);
+  sum[0]+=weight*(l*r);
+  sum[1]+=weight*(l1*r1);
+  sum[2]+=weight*((l1-l)*(r1-r));
+  sum[3]+=weight*(l+r+one);
+  sum[4]+=weight*(l1+r1+one);
+ },8,compact?11:12,13,9,product_polynomial_minimum);
+ const Fr both=alpha[0]+alpha[1];
+ const Fr at_zero=both*sums[0]+alpha[0]*sums[3];
+ const Fr at_one=both*sums[1]+alpha[0]*sums[4];
+ const Fr leading=both*sums[2];
+ const Fr low=one-rho;
+ return polynomial::convolve<Fr>({at_zero,at_one-at_zero-leading,leading},
+                                 equality_prefix*low,equality_prefix*(rho-low));
+}
+
+// Public Equality factors over the unbound bits. In compact storage
+// E(i,0)+E(i,1) is already the suffix weight at i.
+inline bool hasCompactProductEquality(std::size_t width,unsigned round,
+    const ProductPairInputs* inputs,const Fr* rho){
+ return rho && inputs && inputs->equality.size()==((width<<round)/2);
 }
 
 inline polynomial::Cubic<Fr> batchProductRound(std::size_t width,unsigned round,
     const std::vector<Value>& factors,const std::vector<std::vector<Fr>>& folded,
-    const std::array<ProductInputs,2>* inputs,const std::array<Fr,2>& alpha,const Fr* rho,
+    const ProductPairInputs* inputs,const std::array<Fr,2>& alpha,const Fr* rho,
     const Fr& equality_prefix){
  if(auto* metrics=perf5::context){
   metrics->poly_mode=rho?3:0;
@@ -365,13 +417,32 @@ inline polynomial::Cubic<Fr> batchProductRound(std::size_t width,unsigned round,
   }
  }
  auto& workers=nativeWorkers();
- if(round)return batchProductCoefficients(width,[&](unsigned k,std::size_t i){return folded[k][i];},alpha,rho,workers,equality_prefix);
- if(inputs)return batchProductCoefficients(width,[&](unsigned k,std::size_t i){return readProductInput(*inputs,k,i);},alpha,rho,workers,equality_prefix);
+ const bool compact=hasCompactProductEquality(width,round,inputs,rho);
+ if(shiftedLeaves(inputs)){
+  const auto load=[&](unsigned k,std::size_t i){
+   if(round)return folded[k][i];
+   return k?inputs->read[2*i+k-1]:inputs->equality[i];
+  };
+  if(rho){
+   // Both supported modes share this leaf formula. Validate the configured
+   // mode even when this is the tree's only polynomial layer.
+   (void)optimizedLassoKernel();
+   return shiftedLeafCoefficients(width,load,alpha,*rho,workers,equality_prefix,compact);
+  }
+  const auto full_load=[&](unsigned k,std::size_t i){
+   if(!k)return load(0,i);
+   const Fr read=load(1+(k-1)%2,i);
+   return k<=2?read+Fr(1):read;
+  };
+  return batchProductCoefficients(width,full_load,alpha,nullptr,workers);
+ }
+ if(round)return batchProductCoefficients(width,[&](unsigned k,std::size_t i){return folded[k][i];},alpha,rho,workers,equality_prefix,compact);
+ if(inputs)return batchProductCoefficients(width,[&](unsigned k,std::size_t i){return readProductInput(*inputs,k,i);},alpha,rho,workers,equality_prefix,compact);
  return batchProductCoefficients(width,[&](unsigned k,std::size_t i){return factors[k](i);},alpha,rho,workers,equality_prefix);
 }
 
 inline void foldBatchedProductRound(std::size_t width,unsigned round,const Fr& challenge,
-    const std::vector<Value>& factors,std::vector<std::vector<Fr>>& folded,const std::array<ProductInputs,2>* inputs,
+    const std::vector<Value>& factors,std::vector<std::vector<Fr>>& folded,const ProductPairInputs* inputs,
     const Fr* rho,Fr& equality_prefix){
  perf5::Scope folding(perf5::Fold);
  perf5::Scope round_time(round?perf5::FoldLater:perf5::FoldFirst);
@@ -379,10 +450,14 @@ inline void foldBatchedProductRound(std::size_t width,unsigned round,const Fr& c
   if(inputs){perf5::context->c2_fold_calls+=2;perf5::context->c2_fold_pairs+=width;}
   else perf5::context->fold_callbacks+=5*width;
  }
- const auto load=[&](unsigned k,std::size_t i){return inputs?readProductInput(*inputs,k,i):factors[k](i);};
- // The suffix factors sum to one along the folded bit. Apply its challenge
- // factor once in the prefix, avoiding a field multiplication per coordinate.
- foldNativeProduct(width,challenge,folded,!round,load,nativeWorkers(),rho!=nullptr);
+ const bool compact=hasCompactProductEquality(width,round,inputs,rho);
+ if(shiftedLeaves(inputs)){
+  const auto load=[&](unsigned k,std::size_t i){return k?inputs->read[2*i+k-1]:inputs->equality[i];};
+  foldNativeProduct(width,challenge,folded,!round,load,nativeWorkers(),rho!=nullptr,compact);
+ }else{
+  const auto load=[&](unsigned k,std::size_t i){return inputs?readProductInput(*inputs,k,i):factors[k](i);};
+  foldNativeProduct(width,challenge,folded,!round,load,nativeWorkers(),rho!=nullptr,compact);
+ }
  if(rho){
   const Fr low=Fr(1)-*rho;
   equality_prefix*=low+challenge*(*rho-low);

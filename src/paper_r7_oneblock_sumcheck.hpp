@@ -26,6 +26,13 @@ Reduction paddingSumcheck(IO&,std::size_t,const Hidden&,const std::vector<Value>
                           Random*,const std::string&,bool parallel);
 
 void nativeMatrixTerminal(IO&,const Hidden&,const std::vector<Hidden>&,Random*,const std::string&);
+// A missing write array denotes the exact leaf identity write[i] = read[i] + 1.
+struct ProductPairInputs {
+ const std::vector<Fr>& equality;
+ const std::vector<Fr>& read;
+ const std::vector<Fr>* write;
+};
+std::array<Reduction,2> batchedProductSumcheckContiguous(IO&,std::size_t,const std::array<Hidden,2>&,const std::vector<Value>&,Random*,const std::string&,const ProductPairInputs&,const std::vector<Fr>* equality_point=nullptr);
 // Internal borrowed pair: shared equality, independent interleaved child arrays.
 std::array<Reduction,2> batchedProductSumcheckContiguous(IO&,std::size_t,const std::array<Hidden,2>&,const std::vector<Value>&,Random*,const std::string&,const std::array<ProductInputs,2>&,const std::vector<Fr>* equality_point=nullptr);
 std::vector<Fr>productPolynomialContiguous(const ProductInputs&);

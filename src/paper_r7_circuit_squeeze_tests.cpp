@@ -1,5 +1,6 @@
 #include "paper_r7_circuit_squeeze.hpp"
 #include "paper_r7_r6_adapter.hpp"
+#include "paper_r7_execution_target.hpp"
 #include "paper_r2_r6_model.hpp"
 #include "paper_r7_oneblock_gkr.hpp"
 #include "paper_r7_fs_io.hpp"
@@ -9,6 +10,7 @@
 #include <prover.hpp>
 #include <chrono>
 #include <iostream>
+#include <sstream>
 #include <tuple>
 #include <set>
 
@@ -34,6 +36,23 @@ layeredCircuit ordinaryFixture() {
     }
     graph.initSubset();
     return graph;
+}
+
+void publicFingerprint() {
+    using zkgpt::r7::crypto::need;
+    const auto artifacts = zkgpt::r7::buildR6PublicArtifacts(1);
+    const auto expected = zkgpt::r7::executionTarget(1).circuit;
+    for (const auto mode : {SqueezeMode::serial, SqueezeMode::ordinary, SqueezeMode::matrix, SqueezeMode::full}) {
+        const auto reference = buildSqueezePlan(artifacts->graph(), artifacts->plan().shape.sequence_length, mode);
+        const auto reused = buildSqueezePlan(*artifacts, mode);
+        need(zkgpt::r7::crypto::hex(reused.canonical_digest) == expected, "public circuit differs from frozen fingerprint");
+        std::ostringstream original, optimized;
+        writeSqueezePlan(original, reference);
+        writeSqueezePlan(optimized, reused);
+        need(reference.canonical_digest == reused.canonical_digest && reference.digest == reused.digest &&
+             original.str() == optimized.str(), "owner-bound squeeze plan differs from independently hashed graph");
+    }
+    std::cout << "PASS public fingerprint and serialized squeeze plans in all four modes\n";
 }
 
 void planFixture() {
@@ -206,6 +225,124 @@ layeredCircuit sourceTagFixture() {
     }
     graph.initSubset();
     return graph;
+}
+
+// Reproduce the former empty-layer route on the same real wiring as the direct initializer.
+void legacyOutputSeed(::prover& arithmetic, const std::vector<Fr>& g0,
+                      const std::vector<Fr>& g1, const Fr& alpha, const Fr& beta) {
+    auto& seed = arithmetic.C.circuit.back();
+    seed.ty = layerType::PLACE_HOLDER;
+    seed.size = seed.zero_start_id = 1;
+    seed.bit_length = 0;
+    seed.bit_length_u[0] = seed.max_bl_u = i8(g0.size());
+    seed.bit_length_v[0] = g1.empty() ? -1 : i8(g1.size());
+    seed.max_bl_v = i8(g1.size());
+    seed.need_phase2 = !g1.empty();
+    const std::vector<Fr> empty;
+    arithmetic.sumcheckInitAll(empty.begin());
+    arithmetic.sumcheckInit(Fr(0), Fr(0));
+    arithmetic.sumcheckInitPhase1(Fr(1));
+    Fr last = 0, a, b;
+    for (const auto& r : g0) {
+        arithmetic.sumcheckUpdate1(last);
+        last = r;
+    }
+    arithmetic.sumcheckFinalize1(last, a, b);
+    if (!g1.empty()) {
+        arithmetic.sumcheckInitPhase2();
+        last = 0;
+        for (const auto& r : g1) {
+            arithmetic.sumcheckUpdate2(last);
+            last = r;
+        }
+        arithmetic.sumcheckFinalize2(last, a, b);
+    }
+    arithmetic.sumcheckInit(alpha, beta);
+}
+
+std::vector<Fr> collectOrdinaryRounds(::prover& arithmetic, const layer& real) {
+    std::vector<Fr> result;
+    const auto record = [&](unsigned width, const auto& update, const auto& finish, int base) {
+        Fr last = 0, a, b;
+        for (unsigned i = 0; i < width; ++i) {
+            const auto polynomial = (arithmetic.*update)(last);
+            result.insert(result.end(), {polynomial.c, polynomial.b, polynomial.a});
+            last = Fr(base + 3 * int(i));
+        }
+        (arithmetic.*finish)(last, a, b);
+        result.insert(result.end(), {a, b});
+    };
+    arithmetic.sumcheckInitPhase1(Fr(17));
+    record(real.max_bl_u, &::prover::sumcheckUpdate1, &::prover::sumcheckFinalize1, 31);
+    if (real.need_phase2) {
+        arithmetic.sumcheckInitPhase2();
+        record(real.max_bl_v, &::prover::sumcheckUpdate2, &::prover::sumcheckFinalize2, 47);
+    }
+    return result;
+}
+
+void outputSeedDifferential() {
+    using zkgpt::r7::crypto::need;
+    const auto graph = sourceTagFixture();
+    const auto plan = buildSqueezePlan(graph, 1, SqueezeMode::full);
+    const std::vector<Fr> fullU{Fr(3), Fr(5)}, fullV{Fr(7), Fr(11)};
+    struct Seed { std::vector<Fr> u, v; Fr alpha, beta; };
+    const std::vector<Seed> cases{
+        {fullU, {}, Fr(2), Fr(0)},
+        {fullU, fullV, Fr(2), Fr(13)},
+        {{Fr(5)}, fullV, Fr(0), Fr(13)},
+        {fullU, {Fr(7)}, Fr(2), Fr(0)},
+        {{Fr(3), Fr(5), Fr(23)}, {Fr(7), Fr(11), Fr(29)}, Fr(2), Fr(13)}
+    };
+    std::size_t comparisons = 0;
+    for (const auto& node : plan.layers) {
+        const auto real = rebaseOrdinaryLayer(graph, plan, node);
+        need(real.bit_length == 2, "output seed test fixture width");
+        for (const auto& seed : cases) {
+            ::prover old, direct;
+            const auto prepare = [&](::prover& p, u32 size) {
+                p.C.init(0, size);
+                p.C.circuit[0] = graph.circuit.front();
+                p.C.circuit[2] = real;
+                p.val.resize(size);
+                for (u32 i = 0; i < graph.circuit.front().size; ++i)
+                    p.val[0].emplace_back(1 + 3 * i);
+                if (node.parent) {
+                    for (u32 i = 0; i < plan.at(node.parent).size; ++i)
+                        p.val[1].emplace_back(2 + 7 * i);
+                }
+                p.init();
+            };
+            prepare(old, 4);
+            prepare(direct, 3);
+            legacyOutputSeed(old, seed.u, seed.v, seed.alpha, seed.beta);
+            direct.sumcheckInitFromOutputPoints(seed.u, seed.v, seed.alpha, seed.beta);
+            // A failed re-seed must preserve the selected real layer and its points.
+            const auto mustReject = [&](const std::vector<Fr>& u, const std::vector<Fr>& v,
+                                        const Fr& alpha, const Fr& beta) {
+                try {
+                    direct.sumcheckInitFromOutputPoints(u, v, alpha, beta);
+                } catch (const std::invalid_argument&) {
+                    return;
+                }
+                throw std::runtime_error("invalid output seed was accepted");
+            };
+            mustReject({}, fullV, Fr(0), Fr(1));
+            mustReject({Fr(3)}, fullV, Fr(1), Fr(1));
+            mustReject(fullU, {}, Fr(1), Fr(1));
+            mustReject(fullU, {Fr(7)}, Fr(1), Fr(1));
+            mustReject(std::vector<Fr>(25, Fr(3)), fullV, Fr(0), Fr(1));
+            mustReject(fullU, std::vector<Fr>(25, Fr(7)), Fr(1), Fr(0));
+            need(direct.proof_size == 0 && direct.V_mult[0].empty() &&
+                 direct.mult_array[0].empty(), "output seed used sumcheck arithmetic");
+            const auto expected = collectOrdinaryRounds(old, real);
+            const auto actual = collectOrdinaryRounds(direct, real);
+            need(expected == actual, "direct output seed changed real coefficients or endpoints");
+            ++comparisons;
+        }
+    }
+    need(comparisons == 10, "missing output seed comparison");
+    std::cout << "PASS 10 legacy/direct comparisons of all real round coefficients and endpoints\n";
 }
 
 void virtualGates() {
@@ -483,13 +620,15 @@ int main(int argc, char** argv) {
             proveFixture(argv[1], argv[2], std::string(argv[3]) == "full" ? SqueezeMode::full : SqueezeMode::matrix);
         } else if (argc == 2) {
             const std::string mode(argv[1]);
+            if(mode=="output-seed"){outputSeedDifferential();return 0;}
+            if(mode=="public-fingerprint"){publicFingerprint();return 0;}
             if(mode=="virtual-gates"){virtualGates();return 0;}
             if(mode=="virtual-predicate"){virtualPredicates(false);return 0;}
             if(mode=="virtual-bench"){virtualPredicates(true);return 0;}
             if(mode=="virtual-parent"){virtualParentValues();return 0;}
             if(mode=="virtual-lifecycle"){virtualLifecycle();return 0;}
             auto artifacts = zkgpt::r7::buildR6PublicArtifacts(12);
-            auto plan = buildSqueezePlan(artifacts->graph(), artifacts->plan().shape.sequence_length, SqueezeMode::full);
+            auto plan = buildSqueezePlan(*artifacts, SqueezeMode::full);
             writeSqueezePlan(std::cout, plan);
         } else {
             planFixture();

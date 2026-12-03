@@ -6,6 +6,8 @@
 #include <array>
 #include <iosfwd>
 
+namespace zkgpt::r6 { class PublicCircuit; }
+
 namespace zkgpt::r7::oneblock {
 enum class SqueezeMode : unsigned { serial, ordinary, matrix, full };
 
@@ -52,6 +54,8 @@ struct CircuitSqueezePlan {
 };
 
 CircuitSqueezePlan buildSqueezePlan(const layeredCircuit&, std::size_t sequenceLength, SqueezeMode);
+// The owner supplies both the canonical graph and its finalized identity.
+CircuitSqueezePlan buildSqueezePlan(const r6::PublicCircuit&, SqueezeMode);
 u32 squeezedOutput(const layer&, const SqueezedMember&, u32 canonicalSlot);
 layer rebaseOrdinaryLayer(const layeredCircuit&, const CircuitSqueezePlan&, const SqueezedLayer&);
 // Borrows immutable Canonical gate vectors for one layer evaluation.

@@ -36,7 +36,7 @@ class ScopedMode {
  ~ScopedMode(){active=previous_;}
  ScopedMode(const ScopedMode&)=delete;ScopedMode&operator=(const ScopedMode&)=delete;
 };
-std::array<Reduction,2> batch(IO&,std::size_t,const std::array<Hidden,2>&,const std::vector<Value>&,Random*,const std::string&,const std::array<ProductInputs,2>*,const std::vector<Fr>*);
+std::array<Reduction,2> batch(IO&,std::size_t,const std::array<Hidden,2>&,const std::vector<Value>&,Random*,const std::string&,const detail::ProductPairInputs*,const std::vector<Fr>*);
 void originalSingleTerminal(IO&,const Hidden&,const std::vector<Hidden>&,Random*,const std::string&);
 Reduction single(IO&,std::size_t,const Hidden&,const std::vector<Value>&,Random*,const std::string&,const ProductInputs*,bool,const std::vector<Fr>* public_equality_point=nullptr);
 inline bool batchEnabled(){return active!=Mode::Sigma;}

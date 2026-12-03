@@ -127,6 +127,27 @@ void prover::sumcheckInit(const F &alpha_0, const F &beta_0)
     --sumcheck_id;
     prove_timer.stop();
 }
+void prover::sumcheckInitFromOutputPoints(const vector<F>& g0, const vector<F>& g1,
+                                          const F& alpha_0, const F& beta_0) {
+    if (C.size < 2 || C.circuit.size() != C.size ||
+        r_u.size() != C.circuit.size() + 1 || r_v.size() != r_u.size())
+        throw std::logic_error("sumcheck output points require an initialized circuit");
+
+    const int bits = C.circuit.back().bit_length;
+    if (bits < 0 || bits > 24 || g0.empty() || g0.size() > 24 || g1.size() > 24 ||
+        (!alpha_0.isZero() && g0.size() < static_cast<std::size_t>(bits)) ||
+        (!beta_0.isZero() && g1.size() < static_cast<std::size_t>(bits)))
+        throw std::invalid_argument("invalid sumcheck output point dimensions");
+
+    // Own both points before installing their iterators. Carry points may
+    // include extra coordinates beyond the real layer's output width.
+    vector<F> first(g0), second(g1);
+    r_u.back().swap(first);
+    r_v.back().swap(second);
+    sumcheck_id = C.size;
+    sumcheckInit(alpha_0, beta_0);
+}
+
 static ThreadSafeQueue<int> workerq,endq;
 
 namespace {

@@ -196,6 +196,68 @@ void arithmeticTest(){
  std::cout<<"PASS arithmetic seed=20261117 evaluation_checks="<<checks<<" coefficients/five-folds/weights BN254 Fr\n";
 }
 #ifndef KIND01_REFERENCE
+void pairedLeafDifferential(){
+ std::size_t round_checks=0,endpoint_checks=0;
+ for(const std::size_t n:{1u,2u,4u,16u,8192u}){
+  std::vector<Fr> rho(r1::log2exact(n));
+  for(std::size_t bit=0;bit<rho.size();++bit)rho[bit]=Fr(int(bit%5)-1);
+  std::vector<Fr> read(2*n);
+  std::mt19937_64 random(20261202);
+  for(auto& value:read)value=Fr(random());
+  read[0]=Fr(0);read[1]=Fr(-1);
+  for(unsigned mode=0;mode<3;++mode){
+   const bool structured=mode!=0,compact=mode==2 && n>1;
+   const auto full_weights=r1::weights(rho);
+   auto weights=compact?r1::weights(std::vector<Fr>(rho.begin()+1,rho.end())):full_weights;
+   if(!structured)for(auto& w:weights)w=Fr(random());
+   const detail::ProductPairInputs inputs{weights,read,nullptr};
+   const auto* point=structured?&rho:nullptr;
+   std::vector<std::vector<Fr>> explicit_factors(5,std::vector<Fr>(n));
+   explicit_factors[0]=structured?full_weights:weights;
+   for(std::size_t i=0;i<n;++i)for(unsigned side=0;side<2;++side){
+    explicit_factors[1+side][i]=read[2*i+side]+Fr(1);
+    explicit_factors[3+side][i]=read[2*i+side];
+   }
+   const auto original=explicit_factors;
+   const std::vector<std::array<Fr,2>> blends{
+    {Fr(11),Fr(29)},{Fr(0),Fr(1)},{Fr(1),Fr(0)},{Fr(1),Fr(-1)},{Fr(0),Fr(0)}};
+   for(const auto& alpha:blends){
+    explicit_factors=original;
+    std::vector<Value> factors;
+    for(unsigned k=0;k<5;++k)factors.emplace_back([&,k](std::size_t i){return explicit_factors[k][i];});
+    std::vector<std::vector<Fr>> folded(3);
+    Fr prefix=1;
+    for(std::size_t width=n,round=0;width>1;width/=2,++round){
+     const auto* bit=structured?&rho[round]:nullptr;
+     const auto actual=detail::batchProductRound(width,round,factors,folded,&inputs,alpha,bit,prefix);
+     const auto write_poly=detail::productPolynomial(width,{factors[0],factors[1],factors[2]},{},true);
+     const auto read_poly=detail::productPolynomial(width,{factors[0],factors[3],factors[4]},{},true);
+     for(unsigned k=0;k<4;++k)
+      need(actual[k]==alpha[0]*write_poly[k]+alpha[1]*read_poly[k],"paired leaf round coefficient");
+     const Fr challenge=round%3==0?Fr(1):round%3==1?Fr(0):Fr(17);
+     detail::foldBatchedProductRound(width,round,challenge,factors,folded,&inputs,bit,prefix);
+     for(auto& values:explicit_factors){
+      for(std::size_t i=0;i<width/2;++i)values[i]=values[2*i]+challenge*(values[2*i+1]-values[2*i]);
+      values.resize(width/2);
+     }
+     for(unsigned side=0;side<2;++side)for(std::size_t i=0;i<width/2;++i){
+      need(folded[1+side][i]==explicit_factors[3+side][i],"paired read child fold");
+      need(folded[1+side][i]+Fr(1)==explicit_factors[1+side][i],"paired write child fold");
+     }
+     ++round_checks;
+    }
+    for(unsigned k=0;k<5;++k){
+     need(detail::productEndpoint(n,k,factors,folded,&inputs,point,prefix)==explicit_factors[k][0],
+          "paired leaf endpoint order/value");
+     ++endpoint_checks;
+    }
+   }
+  }
+ }
+ std::cout<<"PASS paired leaf round coefficients and child folds="<<round_checks
+          <<" individual endpoints="<<endpoint_checks<<'\n';
+}
+
 void lookupPrepareTest(unsigned width=32768){
  R7Context context;
  const auto actual=width-9;
@@ -251,6 +313,8 @@ void parallelArithmeticTest(unsigned worker_count=4){
  const std::array<Fr,2> alpha{Fr(3),Fr(14)};
  auto original=data;
  auto suffix=data;
+ auto compact=data;
+ compact[0]=r1::weights(std::vector<Fr>(rho.begin()+1,rho.end()));
  Fr equality_prefix=1;
  const auto load=[&](unsigned k,std::size_t i){return original[k][i];};
  const Expression expression{3,{{Fr(1),{0,1,2}}}};
@@ -261,6 +325,9 @@ void parallelArithmeticTest(unsigned worker_count=4){
   const auto suffix_load=[&](unsigned k,std::size_t i){return suffix[k][i];};
   need(optimized==detail::batchProductCoefficients(width,suffix_load,alpha,&rho[round],parallel,equality_prefix),
        "factored Equality coefficients");
+  const auto compact_load=[&](unsigned k,std::size_t i){return compact[k][i];};
+  need(optimized==detail::batchProductCoefficients(width,compact_load,alpha,&rho[round],parallel,equality_prefix,true),
+       "compact Equality coefficients");
   need(detail::batchProductCoefficients(width,current,alpha,nullptr,parallel)==polynomial::bespoke<Fr>(width,current,alpha),"parallel ordinary cubic coefficients");
   std::vector<Value> factors;
   for(unsigned k=0;k<3;++k)factors.emplace_back([&,k](std::size_t j){return data[k][j];});
@@ -273,10 +340,14 @@ void parallelArithmeticTest(unsigned worker_count=4){
   detail::foldNativeProduct(width,challenge,data,round==0,load,serial);
   need(next==data,"parallel Product fold mismatch");
   detail::foldNativeProduct(width,challenge,suffix,round==0,load,parallel,true);
+  detail::foldNativeProduct(width,challenge,compact,false,compact_load,parallel,true,true);
   const Fr lo=Fr(1)-rho[round];
   equality_prefix*=lo+challenge*(rho[round]-lo);
   for(std::size_t j=0;j<width/2;++j)need(equality_prefix*suffix[0][j]==data[0][j],"factored Equality folded value");
-  for(unsigned k=1;k<5;++k)need(suffix[k]==data[k],"factored Equality changed a child");
+  need(compact[0].size()==width/4,"compact Equality state width");
+  for(std::size_t j=0;j<compact[0].size();++j)
+   need(compact[0][j]==suffix[0][2*j]+suffix[0][2*j+1],"compact Equality folds");
+  for(unsigned k=1;k<5;++k)need(suffix[k]==data[k] && compact[k]==data[k],"factored Equality changed a child");
  }
  need(equality_prefix==data[0][0] && suffix[0][0]==Fr(1),"factored Equality endpoint");
  std::array<std::vector<Fr>,2> child{original[1],original[2]};
@@ -482,6 +553,7 @@ int main(int argc,char**argv){try{
  r1::init();std::string mode=argc>1?argv[1]:"shared";std::size_t n=argc>2?std::stoull(argv[2]):8,actual=argc>3 && mode!="productbench" && mode!="productverify"?std::stoull(argv[3]):n;
  if(mode=="productbench" || mode=="productverify"){need(argc==4,"productbench/productverify n proof-path");productBench(n,argv[3],mode=="productverify");return 0;}
 #ifndef KIND01_REFERENCE
+ if(mode=="paired-leaf-differential"){pairedLeafDifferential();return 0;}
  if(mode=="kernelbench"){kernelBenchmark(n);return 0;}
  if(mode=="scaling-differential"){parallelArithmeticTest(n);return 0;}
  if(mode=="source-mle-differential"){sourceMLEDifferential();return 0;}
@@ -519,6 +591,7 @@ int main(int argc,char**argv){try{
  if(mode=="arithmetic"){arithmeticTest();
 #ifndef KIND01_REFERENCE
  parallelArithmeticTest();
+ pairedLeafDifferential();
  lookupPrepareTest();
  lookupPrepareTest(8192);
 #endif

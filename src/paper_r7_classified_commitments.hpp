@@ -130,7 +130,7 @@ class Commitments {
  void deferBaseMapped(const std::string&,std::size_t actual,std::size_t padded,std::function<std::size_t(std::size_t)>,const Hidden&,const std::vector<Fr>&,const void*descriptor,Bytes public_mapping={});
  std::unique_ptr<Authentication>category_auth_;bool category_failed_=false;
  std::vector<Fr>kernel(std::size_t,const std::vector<Fr>&,const Authentication&)const;
- std::optional<Fr>categoryKernelEndpoint(const std::vector<Fr>&,const std::vector<Fr>&,const Authentication&,bool require_profitable=true)const;
+ std::optional<Fr>categoryKernelEndpoint(const std::vector<Fr>&,const std::vector<Fr>&,const Authentication&,bool require_profitable=true,unified::detail::Workers* workers=nullptr)const;
  Fr kernelEndpoint(std::size_t,const std::vector<Fr>&,const Authentication&,const std::vector<Fr>&)const;
  IO&io_;const Layout&layout_;std::string identity_,session_;Random*rng_;std::vector<Root>roots_;std::vector<Claim>claims_;std::set<std::string>names_;bool sealed_=false,tails_constrained_=false,authenticated_=false;
  std::optional<single::Public>single_pc_;std::optional<single::Secret>single_secret_;std::vector<Fr>single_x_;

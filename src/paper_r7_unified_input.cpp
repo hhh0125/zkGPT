@@ -80,7 +80,7 @@ Reduction reduce(IO&io,std::size_t n,const std::vector<Segment>&requested_segmen
  Writer statement;statement.text(suite);statement.number(n,8);statement.number(2);statement.raw(encode(initial.handle));statement.number(segments.size());for(auto s:segments){statement.number(s.offset,8);statement.number(s.padded,8);}bindPublic(io,role+"/statement",statement.b);
  auto previous=initial;std::vector<Fr>point;Round last;
  std::unique_ptr<FoldedU>folded_u;
- if(io.prover() && state && inputs)folded_u=std::make_unique<FoldedU>(fixed,inputs,io.session());
+ if(io.prover() && state && inputs)folded_u=std::make_unique<FoldedU>(fixed,inputs,io.session(),state->replaysRoundZero());
  auto retained=folded_u.get();
  const bool detailed=crypto::opt2MetricsEnabled();
  const auto u_options=state && inputs?UOptions::environment():UOptions{};

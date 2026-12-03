@@ -236,7 +236,7 @@ int main(int argc,char**argv){LifecycleTiming lifecycle;std::unique_ptr<Tracked>
 #ifdef R7_FS_FULL12
  if(squeezeMode!=SqueezeMode::serial){
   const auto squeezeStarted=PhaseClock::now();
-  squeeze=buildSqueezePlan(publicArtifacts->graph(),ctx.plan.shape.sequence_length,squeezeMode);
+  squeeze=buildSqueezePlan(*publicArtifacts,squeezeMode);
   applySqueezeCoverage(plan,*squeeze);
   const bool directMatrix=squeeze->mode!=SqueezeMode::ordinary && !squeeze->matrix_groups.empty();
   liveSuite=!directMatrix?

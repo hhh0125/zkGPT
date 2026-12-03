@@ -12,6 +12,7 @@
 namespace zkgpt::r7::oneblock::unified {
 namespace {
 using Clock=std::chrono::steady_clock;
+constexpr std::size_t minimum_replay_width=1u<<14;
 double seconds(Clock::time_point t){return std::chrono::duration<double>(Clock::now()-t).count();}
 std::uint64_t rssBytes(){
  std::ifstream f("/proc/self/statm");std::uint64_t total=0,resident=0;
@@ -33,9 +34,14 @@ struct PublicK::Impl {
  struct Root {detail::KFrBuffer values;bool built=false,touched=false;};
  std::vector<Segment>segments;BuildInto build_into;Build legacy_build;bool direct_build;std::string session;
  std::vector<Fr>point;std::vector<Root>roots;unsigned bits=0;
- bool ended=false,failed=false,borrowed=false;KMetrics metrics;
- Impl(const std::vector<Segment>&s,BuildInto b,Build legacy,KBudget,const std::string&id,std::size_t domain)
- :segments(s),build_into(std::move(b)),legacy_build(std::move(legacy)),direct_build(bool(build_into)),session(id),roots(s.size()){
+ bool ended=false,failed=false,borrowed=false;
+ const bool replay_round_zero;
+ KMetrics metrics;
+ Impl(const std::vector<Segment>&s,BuildInto b,Build legacy,KBudget,const std::string&id,std::size_t domain,bool replay)
+ :segments(s),build_into(std::move(b)),legacy_build(std::move(legacy)),direct_build(bool(build_into)),session(id),roots(s.size()),
+   replay_round_zero(replay && std::any_of(s.begin(),s.end(),[](const Segment& segment){
+    return segment.padded>=minimum_replay_width;
+   })){
   need((build_into || legacy_build) && !session.empty() && !segments.empty() && segments.size()<=8193,"public K constructor bound");
   std::size_t end=0;
   for(auto segment:segments){
@@ -84,7 +90,9 @@ struct PublicK::Impl {
   ++metrics.state_read_coordinates;return root.values[j];
  }
  Root&ensureRoot(std::size_t k){
-  auto&root=roots.at(k);root.touched=true;
+  auto&root=roots.at(k);
+  const bool replay=root.touched;
+  root.touched=true;
   if(!root.built){
    need(point.empty(),"public K unbuilt root after challenge");
    const auto count=segments[k].padded;
@@ -96,25 +104,42 @@ struct PublicK::Impl {
    start=Clock::now();
    try{build_into(k,next.data(),count);}
    catch(...){
-    auto elapsed=seconds(start);metrics.initial_build_seconds+=elapsed;
+    auto elapsed=seconds(start);(replay?metrics.replay_build_seconds:metrics.initial_build_seconds)+=elapsed;
     if(direct_build)metrics.direct_build_seconds+=elapsed;
     throw;
    }
-   auto elapsed=seconds(start);metrics.initial_build_seconds+=elapsed;
+   auto elapsed=seconds(start);(replay?metrics.replay_build_seconds:metrics.initial_build_seconds)+=elapsed;
    if(direct_build)metrics.direct_build_seconds+=elapsed;
    add(metrics.mmap_live_bytes,count*sizeof(Fr));add(metrics.mapped_bytes,next.mappedBytes());
    root.values=std::move(next);root.built=true;
-   ++metrics.unique_root_builds;++metrics.initial_builds;peak();
+   if(replay)++metrics.rebuild_calls;
+   else{++metrics.unique_root_builds;++metrics.initial_builds;}
+   peak();
   }
   return root;
  }
+ void retireAfterRead(Root&root){
+  // Preserve small tiles. Replaying large tiles keeps only the folded
+  // half live across the first challenge at the cost of one extra build.
+  if(!replay_round_zero || !point.empty() || root.values.size()<minimum_replay_width)return;
+  const auto bytes=root.values.size()*sizeof(Fr);
+  const auto mapped=root.values.mappedBytes();
+  root.values.clear();
+  root.built=false;
+  metrics.mmap_live_bytes-=bytes;
+  metrics.mapped_bytes-=mapped;
+  add(metrics.round_zero_retired_bytes,bytes);
+ }
  void with(std::size_t k,const std::function<void(const Value&)>&consume){
-  ensureRoot(k);
+  auto& root=ensureRoot(k);
   consume([this,k](std::size_t j){return at(k,j);});
+  retireAfterRead(root);
  }
  void advance(const Fr&challenge,detail::Workers*workers){
   // Validate every root before changing any value or reclaiming a page.
-  for(const auto&root:roots)need(root.built && root.touched,"public K incomplete round state");
+  const bool first_replay=replay_round_zero && point.empty() &&
+     std::any_of(roots.begin(),roots.end(),[](const Root& root){return !root.built;});
+  for(const auto&root:roots)need(root.touched && (root.built || first_replay),"public K incomplete round state");
   auto sample_start=Clock::now();resident();metrics.resident_sampling_seconds+=seconds(sample_start);
   auto start=Clock::now();auto cpu=crypto::processCPU();
   auto released_before=metrics.unmapped_tail_bytes;
@@ -125,7 +150,7 @@ struct PublicK::Impl {
     auto left=values[2*j],right=values[2*j+1];values[j]=left+challenge*(right-left);
    }
   };
-  if(parallel){
+  if(parallel && !first_replay){
    std::vector<std::size_t>counts;
    counts.reserve(roots.size());
    for(const auto&root:roots)counts.push_back(root.values.size()/2);
@@ -135,8 +160,40 @@ struct PublicK::Impl {
   }
   for(std::size_t k=0;k<roots.size();++k){
    auto&root=roots[k];
-   root.touched=false;const auto n=root.values.size();if(n<=1)continue;
-   if(!parallel){
+   const bool needs_rebuild=!root.built;
+   if(needs_rebuild)ensureRoot(k);
+   root.touched=false;
+   const auto n=root.values.size();
+   if(n<=1)continue;
+   if(needs_rebuild && parallel){
+    const auto arithmetic_start=Clock::now();
+    const auto allocation_start=Clock::now();
+    detail::KFrBuffer contracted(n/2);
+    metrics.mmap_allocation_seconds+=seconds(allocation_start);
+    add(metrics.mmap_live_bytes,contracted.size()*sizeof(Fr));
+    add(metrics.mapped_bytes,contracted.mappedBytes());
+    peak();
+    const auto jobs=std::min<std::size_t>(workers->count(), std::max<std::size_t>(1,n/(2*16384)));
+    workers->run(jobs,[&](std::size_t job){
+     for(auto j=(n/2)*job/jobs;j<(n/2)*(job+1)/jobs;++j){
+      const auto left=root.values[2*j],right=root.values[2*j+1];
+      contracted[j]=left+challenge*(right-left);
+     }
+    },jobs>1);
+    if(jobs>1)add(metrics.parallel_fold_jobs,jobs);
+    metrics.fold_arithmetic_wall_seconds+=seconds(arithmetic_start);
+    const auto unmap_start=Clock::now();
+    metrics.mapped_bytes-=root.values.mappedBytes();
+    metrics.mmap_live_bytes-=n*sizeof(Fr);
+    add(metrics.unmapped_tail_bytes,root.values.mappedBytes()-contracted.mappedBytes());
+    ++metrics.unmap_calls;
+    root.values=std::move(contracted);
+    metrics.unmap_wall_seconds+=seconds(unmap_start);
+    add(metrics.fold_coordinates,n);
+    add(metrics.fold_write_coordinates,n/2);
+    continue;
+   }
+   if(!parallel || first_replay){
     auto arithmetic_start=Clock::now();fold(k,0,n/2);
     metrics.fold_arithmetic_wall_seconds+=seconds(arithmetic_start);
    }
@@ -165,9 +222,9 @@ struct PublicK::Impl {
  }
 };
 PublicK::PublicK(const std::vector<Segment>&s,Build b,KBudget cap,const std::string&id,std::size_t domain)
- :p_(std::make_unique<Impl>(s,BuildInto{},std::move(b),cap,id,domain)){}
-PublicK::PublicK(const std::vector<Segment>&s,BuildInto b,KBudget cap,const std::string&id,std::size_t domain)
- :p_(std::make_unique<Impl>(s,std::move(b),Build{},cap,id,domain)){}
+ :p_(std::make_unique<Impl>(s,BuildInto{},std::move(b),cap,id,domain,false)){}
+PublicK::PublicK(const std::vector<Segment>&s,BuildInto b,KBudget cap,const std::string&id,std::size_t domain,bool replay_round_zero)
+ :p_(std::make_unique<Impl>(s,std::move(b),Build{},cap,id,domain,replay_round_zero)){}
 PublicK::~PublicK()=default;
 void PublicK::withRoot(std::size_t k,const std::string&id,const std::function<void(const Value&)>&consume){
  need(!p_->borrowed,"public K active span borrow");
@@ -184,6 +241,7 @@ void PublicK::withRootSpan(std::size_t k,const std::string&id,const std::functio
   consume(root.values.data(),count);
   p_->borrowed=false;
   add(p_->metrics.state_read_coordinates,count);
+  p_->retireAfterRead(root);
  }catch(...){p_->borrowed=false;p_->poison();throw;}
 }
 void PublicK::advance(const std::string&id,const Fr&challenge,detail::Workers*workers){
@@ -192,6 +250,7 @@ void PublicK::advance(const std::string&id,const Fr&challenge,detail::Workers*wo
                       "public K challenge/phase bound");p_->advance(challenge,workers);}
  catch(...){p_->poison();throw;}
 }
+bool PublicK::replaysRoundZero()const{return p_->replay_round_zero;}
 Fr PublicK::endpoint(const std::string&id,const std::vector<Fr>&point){
  need(!p_->borrowed,"public K active span borrow");
  try{
@@ -209,6 +268,7 @@ void PublicK::report()const{
  std::cerr<<"OPT3C_K {\"storage\":\"anonymous-mmap\",\"legacy_cache_metrics_deprecated\":true,";
 #define K_METRIC(name,field) std::cerr<<"\"" name "\":"<<m.field<<",";
  K_METRIC("K_unique_root_builds",unique_root_builds) K_METRIC("K_rebuild_calls",rebuild_calls)
+ K_METRIC("K_round_zero_retired_bytes",round_zero_retired_bytes)
  K_METRIC("K_mmap_live_bytes",mmap_live_bytes) K_METRIC("K_mmap_peak_bytes",mmap_peak_bytes)
  K_METRIC("K_mapped_bytes",mapped_bytes) K_METRIC("K_mapped_peak_bytes",mapped_peak_bytes)
  K_METRIC("K_resident_bytes",resident_bytes) K_METRIC("K_resident_peak_bytes",resident_peak_bytes)
@@ -216,7 +276,7 @@ void PublicK::report()const{
  K_METRIC("K_fold_coordinates",fold_coordinates) K_METRIC("K_state_read_coordinates",state_read_coordinates)
  K_METRIC("K_fold_write_coordinates",fold_write_coordinates) K_METRIC("K_parallel_fold_jobs",parallel_fold_jobs)
  K_METRIC("K_fold_arithmetic_wall_seconds",fold_arithmetic_wall_seconds) K_METRIC("K_resident_sampling_seconds",resident_sampling_seconds)
- K_METRIC("K_initial_build_seconds",initial_build_seconds)
+ K_METRIC("K_initial_build_seconds",initial_build_seconds) K_METRIC("K_replay_build_seconds",replay_build_seconds)
  K_METRIC("K_fold_wall_seconds",fold_wall_seconds) K_METRIC("K_fold_cpu_seconds",fold_cpu_seconds)
  K_METRIC("K_mmap_allocation_seconds",mmap_allocation_seconds) K_METRIC("K_unmap_wall_seconds",unmap_wall_seconds)
  K_METRIC("K_file_read_bytes",file_read_bytes) K_METRIC("K_file_write_bytes",file_write_bytes)

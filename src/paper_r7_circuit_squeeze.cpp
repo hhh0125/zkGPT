@@ -1,4 +1,6 @@
 #include "paper_r7_circuit_squeeze.hpp"
+#include "paper_r2_r6_model.hpp"
+#include <charconv>
 #include <gkr_protocol.hpp>
 #include <algorithm>
 #include <limits>
@@ -225,7 +227,8 @@ const SqueezedLayer& CircuitSqueezePlan::at(u32 id) const {
     return layers.at(id - 1);
 }
 
-CircuitSqueezePlan buildSqueezePlan(const layeredCircuit& graph, std::size_t sequence, SqueezeMode mode) {
+namespace {
+CircuitSqueezePlan buildSqueezeTopology(const layeredCircuit& graph, std::size_t sequence, SqueezeMode mode) {
     need(graph.size >= 2 && graph.circuit.size() == graph.size &&
          graph.circuit.front().ty == layerType::INPUT && sequence && sequence == padded(sequence),
          "Squeeze canonical graph shape");
@@ -247,7 +250,6 @@ CircuitSqueezePlan buildSqueezePlan(const layeredCircuit& graph, std::size_t seq
     CircuitSqueezePlan plan;
     plan.mode = mode;
     plan.sequence_length = sequence;
-    plan.canonical_digest = fingerprintCircuit(graph);
     for (const auto& [key, cohort] : cohorts) {
         (void)key;
         const auto& example = cohort.front();
@@ -273,6 +275,27 @@ CircuitSqueezePlan buildSqueezePlan(const layeredCircuit& graph, std::size_t seq
     need(std::all_of(visited.begin() + 1, visited.end(), [](bool covered) { return covered; }),
          "Squeeze omitted canonical layer");
     formMatrixGroups(plan, graph);
+    return plan;
+}
+}
+
+CircuitSqueezePlan buildSqueezePlan(const layeredCircuit& graph, std::size_t sequence, SqueezeMode mode) {
+    auto plan = buildSqueezeTopology(graph, sequence, mode);
+    plan.canonical_digest = fingerprintCircuit(graph);
+    plan.digest = digestPlan(plan);
+    return plan;
+}
+
+CircuitSqueezePlan buildSqueezePlan(const r6::PublicCircuit& owner, SqueezeMode mode) {
+    auto plan = buildSqueezeTopology(owner.graph(), owner.plan().shape.sequence_length, mode);
+    // finalizeModelQueries generated this hex string from the same immutable graph.
+    const auto& id = owner.plan().circuit_id;
+    need(id.size() == 2 * plan.canonical_digest.size(), "Squeeze canonical fingerprint length");
+    for (std::size_t i = 0; i < plan.canonical_digest.size(); ++i) {
+        const auto* begin = id.data() + 2 * i;
+        const auto parsed = std::from_chars(begin, begin + 2, plan.canonical_digest[i], 16);
+        need(parsed.ec == std::errc{} && parsed.ptr == begin + 2, "Squeeze canonical fingerprint encoding");
+    }
     plan.digest = digestPlan(plan);
     return plan;
 }

@@ -114,12 +114,18 @@ Reduction productSumcheck(IO&io,std::size_t n,const Hidden&initial,const std::ve
  if(masked::singleEnabled())return masked::single(io,n,initial,factors,rng,role,inputs,true,public_equality_point);
  return expressionSumcheckImpl(io,n,initial,factors,Expression{3,{{Fr(1),{0,1,2}}}},rng,role,true,inputs);
 }
-static std::array<Reduction,2> batchedProductSumcheckImpl(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const std::array<ProductInputs,2>*inputs,const std::vector<Fr>*equality_point){
+static std::array<Reduction,2> batchedProductSumcheckImpl(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const detail::ProductPairInputs*inputs,const std::vector<Fr>*equality_point){
  if(equality_point)need(equality_point->size()==r1::log2exact(n),"Product01 equality point dimensions");
  const bool b2=perf6::enabled("ZKGPT_PERF6_B2");perf6::ScopedMessages message_options(b2);
  perf5::Scope batched_time(perf5::BatchedProduct);
  if(auto*c=perf5::context)c->batched_calls+=io.prover();
- if(inputs){need(io.prover(),"Product01 continuous prover only");for(const auto&input:*inputs)need(input.equality.size()==n && input.children.size()==2*n,"Product01 continuous dimensions");need(&(*inputs)[0].equality==&(*inputs)[1].equality,"Product01 shared equality");}
+ if(inputs){
+  need(io.prover(),"Product01 continuous prover only");
+  const bool compact_allowed=n>1 && equality_point && masked::batchEnabled() && masked::publicEqualityEnabled();
+  need((inputs->equality.size()==n || (compact_allowed && inputs->equality.size()==n/2)) &&
+       inputs->read.size()==2*n && (!inputs->write || inputs->write->size()==2*n),
+       "Product01 continuous dimensions");
+ }
  need(n && n<=(1u<<24) && !(n&(n-1)),"Product01 sumcheck domain");
  if(masked::batchEnabled())return masked::batch(io,n,initial,factors,rng,role,inputs,equality_point);
  Writer statement;statement.text("R7-PRODUCT01-LASSO-BATCH-v2");statement.number(n,8);
@@ -131,7 +137,7 @@ static std::array<Reduction,2> batchedProductSumcheckImpl(IO&io,std::size_t n,co
  const std::vector<Fr>alpha{io.coin(role+"/batch-alpha/0"),io.coin(role+"/batch-alpha/1")};
  Hidden previous=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);
  bindPublic(io,role+"/aggregate-initial",encode(previous.handle));
- std::vector<std::vector<Fr>>folded(5);std::vector<Fr>point;Fr equality_prefix=1;
+ std::vector<std::vector<Fr>>folded(detail::shiftedLeaves(inputs)?3:5);std::vector<Fr>point;Fr equality_prefix=1;
  auto current=n;unsigned round=0;
  while(current>1){
   std::vector<Fr>aggregate(4,Fr(0));
@@ -160,7 +166,7 @@ static std::array<Reduction,2> batchedProductSumcheckImpl(IO&io,std::size_t n,co
   current/=2;++round;
  }
  perf5::Scope t(perf5::Endpoint);perf5::Scope b2_time(perf5::B2Message,b2);std::vector<Hidden>ends;
- for(unsigned k=0;k<5;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?(n==1?factors[k](0):k==0 && equality_point?equality_prefix:folded[k][0]):Fr(0),rng));
+ for(unsigned k=0;k<5;++k)ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),io.prover()?detail::productEndpoint(n,k,factors,folded,inputs,equality_point,equality_prefix):Fr(0),rng));
  // Preserve all five independent endpoint handles. Four multiplication
  // equations certify z_b=L_b*R_b and t_b=E*z_b; one explicit linear row binds
  // the final aggregate claim to alpha0*t0+alpha1*t1.
@@ -177,6 +183,11 @@ std::array<Reduction,2> batchedProductSumcheck(IO&io,std::size_t n,const std::ar
  return batchedProductSumcheckImpl(io,n,initial,factors,rng,role,nullptr,equality_point);
 }
 std::array<Reduction,2> detail::batchedProductSumcheckContiguous(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const std::array<ProductInputs,2>&inputs,const std::vector<Fr>*equality_point){
+ need(&inputs[0].equality==&inputs[1].equality,"Product01 shared equality");
+ const ProductPairInputs pair{inputs[0].equality,inputs[1].children,&inputs[0].children};
+ return batchedProductSumcheckImpl(io,n,initial,factors,rng,role,&pair,equality_point);
+}
+std::array<Reduction,2> detail::batchedProductSumcheckContiguous(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const ProductPairInputs&inputs,const std::vector<Fr>*equality_point){
  return batchedProductSumcheckImpl(io,n,initial,factors,rng,role,&inputs,equality_point);
 }
 

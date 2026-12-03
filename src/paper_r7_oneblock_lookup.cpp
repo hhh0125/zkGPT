@@ -137,22 +137,20 @@ void hiddenBatchedProduct(IO&io,std::size_t n,const std::array<Hidden,2>&roots,c
   need(base && base->size()==n,"Product01 base dimension");
   {
    perf5::Scope t(perf5::TreeLeaf);
-   auto write=std::make_shared<std::vector<Fr>>(n);
-   tree[0].push_back(write);tree[1].push_back(base);
    if(n>2){
     std::array<std::shared_ptr<std::vector<Fr>>,2> parents;
     {perf5::Scope allocate(perf5::TreeAllocInit);
      for(auto& parent:parents)parent=std::make_shared<std::vector<Fr>>(n/2);
     }
     perf5::Scope fused(perf5::PairedLeafParent);
-    const auto partitions=detail::productPairedLeaves(*base,*write,parents[0]->data(),
-                                                      parents[1]->data(),detail::nativeWorkers());
+    const auto partitions=detail::productPairedParents(*base,parents[0]->data(),
+                                                       parents[1]->data(),detail::nativeWorkers());
     if(auto* metrics=perf5::context){
      metrics->tree_workers=std::max(metrics->tree_workers,partitions);
      if(partitions>1)++metrics->parallel_tree_layers;
     }
     for(unsigned b=0;b<2;++b)tree[b].push_back(std::move(parents[b]));
-   }else detail::productPairedLeaves(*base,*write,nullptr,nullptr,detail::nativeWorkers());
+   }
   }
   for(std::size_t width=n/2;width>2;width/=2){
    std::array<std::shared_ptr<std::vector<Fr>>,2> next;
@@ -167,23 +165,40 @@ void hiddenBatchedProduct(IO&io,std::size_t n,const std::array<Hidden,2>&roots,c
  auto carry=roots;std::vector<Fr>row;auto d=r1::log2exact(n);
  for(unsigned layer=0;layer<d;++layer){
   auto width=std::size_t(1)<<layer;auto name=batch+"/level/"+std::to_string(layer);std::vector<Value>f;std::shared_ptr<std::vector<Fr>>weights;
+  const bool leaf=layer+1==d;
+  std::optional<detail::ProductPairInputs> inputs;
   if(io.prover()){
-   {perf5::Scope t(perf5::Weights);perf5::weights(width);weights=std::make_shared<std::vector<Fr>>(detail::productEqualityWeights(row,detail::nativeWorkers()));if(perf5::context)perf5::context->weight_muls-=width-1;}
-   f.push_back([weights](std::size_t j){return weights->at(j);});
-   for(unsigned b=0;b<2;++b){auto child=tree[b].at(d-layer-1);f.push_back([child](std::size_t j){return child->at(2*j);});f.push_back([child](std::size_t j){return child->at(2*j+1);});}
+   const bool compact=width>1 && masked::batchEnabled() && masked::publicEqualityEnabled();
+   {
+    perf5::Scope t(perf5::Weights);
+    const auto weight_count=compact?width/2:width;
+    perf5::weights(weight_count);
+    const std::vector<Fr> weight_point(row.begin()+compact,row.end());
+    weights=std::make_shared<std::vector<Fr>>(detail::productEqualityWeights(weight_point,detail::nativeWorkers()));
+    if(perf5::context)perf5::context->weight_muls-=weight_count-1;
+   }
+   if(compact){
+    const Fr low=Fr(1)-row.front(),high=row.front();
+    f.push_back([weights,low,high](std::size_t j){return weights->at(j/2)*(j%2?high:low);});
+   }else f.push_back([weights](std::size_t j){return weights->at(j);});
+   {
+    perf5::Scope construct(perf5::InputsConstruct);perf5::Scope c2_time(perf5::C2Input);
+    if(leaf)inputs.emplace(detail::ProductPairInputs{*weights,*base,nullptr});
+    else{
+     const auto child_level=d-layer-2;
+     inputs.emplace(detail::ProductPairInputs{*weights,*tree[1].at(child_level),tree[0].at(child_level).get()});
+    }
+    if(perf5::context)perf5::context->input_constructions+=2;
+   }
+   for(unsigned k=1;k<5;++k)f.emplace_back([&inputs,k](std::size_t j){return detail::readProductInput(*inputs,k,j);});
   }
   std::array<Reduction,2>end;
   if(io.prover()){
-   std::optional<std::array<ProductInputs,2>>inputs;
-   {perf5::Scope construct(perf5::InputsConstruct);perf5::Scope c2_time(perf5::C2Input);
-    inputs.emplace(std::array<ProductInputs,2>{{{*weights,*tree[0].at(d-layer-1)},{*weights,*tree[1].at(d-layer-1)}}});
-    if(perf5::context)perf5::context->input_constructions+=2;
-   }
    end=detail::batchedProductSumcheckContiguous(io,width,carry,f,rng,name+"/sumcheck",*inputs,&row);
   }else end=batchedProductSumcheck(io,width,carry,f,rng,name+"/sumcheck",&row);
   if(!(masked::batchEnabled() && masked::publicEqualityEnabled())){perf5::Scope t(perf5::Equality);constant(io,end[0].endpoints[0],r1::equality(row,end[0].point),rng,name+"/equality");}
   {perf5::Scope t(perf5::Carry);auto r=io.coin(name+"/fold");for(unsigned b=0;b<2;++b){auto label=name+"/instance/"+std::to_string(b)+"/carry";carry[b]=combine(io.session(),label,{end[b].endpoints[1],end[b].endpoints[2]},{Fr(1)-r,r});io.bindReconstructed(label,encode(carry[b].handle));}row=end[0].point;row.insert(row.begin(),r);}
-  if(io.prover()){perf5::Scope t(perf5::TreeFree);f.clear();for(auto&t:tree)t.at(d-layer-1).reset();}
+  if(io.prover() && !leaf){perf5::Scope t(perf5::TreeFree);for(auto&t:tree)t.at(d-layer-2).reset();}
  }
  {perf5::Scope t(perf5::LeafAuthentication);auth(io,row,carry,rng,batch+"/leaf");}
  {perf5::Scope t(perf5::Coverage);for(unsigned b=0;b<2;++b){auto prefix=role+"/"+std::to_string(b);for(unsigned layer=0;layer<d;++layer)evidence(io,prefix+"/level/"+std::to_string(layer));evidence(io,prefix+"/root");}}

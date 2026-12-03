@@ -96,6 +96,7 @@ static Round quadraticRoundStreamingImpl(std::size_t n,const std::vector<Segment
   InputSpan span;if(inputs){auto original=inputs(k);need(original.padded==s.padded && original.stored<=original.padded && (!original.stored || original.data || original.read),"OPT3D invalid sealed RowMajor span bounds");span=folded?folded->span(k,session,prefix,original):original;need(span.padded==(cached?(s.padded>>low):s.padded),"PERF4 U local span dimension");}
   if(inputs){if(cached)++m.state_hits;else{++m.state_misses;if(span.stored){if(span.storage_identity)source_chunks.insert(span.storage_identity);else m.storage_identity_complete=false;}}}
   const auto length=s.padded>>low;
+  std::size_t fused_fold_source_elements=0;
   auto root_start=Clock::now();auto root_cpu=diagnostic?crypto::processCPU():0;auto before=m;unsigned calls=0;
   auto consume=[&](const Value&a,const Value&b,const Fr*kernel){need(++calls==1 && (inputs || a) && (kernel || b),"OPT3D factor oracle invocation");
    auto kernelRead=[&](std::size_t j){return kernel?kernel[j]:b(j);};
@@ -110,33 +111,49 @@ static Round quadraticRoundStreamingImpl(std::size_t n,const std::vector<Segment
    };
    
    for(std::size_t first=0;first<length;){auto count=std::min<std::size_t>(length-first,2*options.tile_pairs);
-    if(kernel && (options.optimization&U3) && (cached || block==1) && t<d &&
-       !options.observe && first<span.stored){
+    const auto source_width=cached?std::size_t(1):block;
+    if(kernel && (options.optimization&U3) && source_width<=2 && t<d &&
+       !options.observe && first<span.stored/source_width){
      // The fused path takes a synchronous borrow and does not use the staging
      // tile. Dispatch a larger contiguous range to amortize worker wakeups.
      constexpr std::size_t fused_tiles_per_dispatch=16;
      const auto limit=parallel_products && (span.data || span.stable_windows)
                       ? 2*options.tile_pairs*fused_tiles_per_dispatch : count;
-     auto available=std::min({limit,length-first,span.stored-first});
-     InputWindow window{span.data?span.data+first:nullptr,available};
+     const auto source_first=first*source_width;
+     const auto available=source_width*std::min({limit,length-first,(span.stored-source_first)/source_width});
+     InputWindow window{span.data?span.data+source_first:nullptr,available};
      if(!window.data && span.window){
-      window=span.window(first,available);
+      window=span.window(source_first,available);
       need(window.count && window.count<=available,"UnifiedInput source window bounds");
      }
      // An odd boundary consumes at most one staged pair across two windows.
-     count=std::max<std::size_t>(2,window.count&~std::size_t(1));
-     if(window.data && window.count>=2){
+     const auto values=window.count/source_width;
+     count=std::max<std::size_t>(2,values&~std::size_t(1));
+     if(window.data && values>=2){
       const auto fused_start=Clock::now();
       const auto* source=window.data;
       const auto* public_values=kernel+first;
-      dispatchPairs(count,[&](Product&local,std::size_t lo,std::size_t hi){
-       for(auto j=lo;j<hi;j+=2)local.add(source[j],source[j+1],public_values[j],public_values[j+1],three,terminal);
-      });
+      if(source_width==1){
+       dispatchPairs(count,[&](Product&local,std::size_t lo,std::size_t hi){
+        for(auto j=lo;j<hi;j+=2)local.add(source[j],source[j+1],public_values[j],public_values[j+1],three,terminal);
+       });
+      }else{
+       const auto& challenge=prefix.front();
+       const auto fold=[&](std::size_t j)->Fr{
+        const auto& left=source[2*j];
+        return left+challenge*(source[2*j+1]-left);
+       };
+       dispatchPairs(count,[&](Product&local,std::size_t lo,std::size_t hi){
+        for(auto j=lo;j<hi;j+=2)local.add(fold(j),fold(j+1),public_values[j],public_values[j+1],three,terminal);
+       });
+       fused_fold_source_elements+=2*count;
+      }
       const auto fused_seconds=elapsed(fused_start);
       m.fused_wall+=fused_seconds;m.product_wall+=fused_seconds;
-      m.read_elements+=count;
-      if(cached)m.retained_read_elements+=count;else m.original_read_elements+=count;
-      m.u_span_elements+=count;
+      const auto consumed=count*source_width;
+      m.read_elements+=consumed;
+      if(cached)m.retained_read_elements+=consumed;else m.original_read_elements+=consumed;
+      m.u_span_elements+=consumed;
       ++m.scan_calls;first+=count;
       continue;
      }
@@ -209,7 +226,12 @@ static Round quadraticRoundStreamingImpl(std::size_t n,const std::vector<Segment
   // U was already root-local in OPT3-C: no Root-Centric map queries here.
   const auto visited=cached?length:(inputs && options.elide_zero_suffix)?span.stored:s.padded;
   m.contracted_coordinates+=visited;m.implicit_zero_coordinates+=cached?0:s.padded-visited;
-  if(low && !cached){const auto groups=(visited+wp->low.size()-1)/wp->low.size();m.multiplications+=options.factored?visited+(wp->high.size()==1?0:groups):2*visited;m.additions+=visited+(options.factored?groups:0);}
+  if(low && !cached){
+   const auto staged=visited-fused_fold_source_elements;
+   const auto groups=(staged+wp->low.size()-1)/wp->low.size();
+   m.multiplications+=fused_fold_source_elements/2+(options.factored?staged+(wp->high.size()==1?0:groups):2*staged);
+   m.additions+=fused_fold_source_elements+staged+(options.factored?groups:0);
+  }
   if(!cached && options.striped_dot && options.factored && low>=2){const auto groups=visited/wp->low.size();m.striped_dot_groups+=groups;m.additions+=3*groups;}
   if(diagnostic)std::cerr<<"R7_ZERO_SUFFIX_ROOT {\"round\":"<<t<<",\"root\":"<<k<<",\"covered_coordinates\":"<<s.padded<<",\"contracted_coordinates\":"<<(cached?s.padded:visited)<<",\"implicit_zero_coordinates\":"<<(cached?0:s.padded-visited)<<",\"source_payload_read_bytes\":"<<(inputs?span.stored:s.padded)*sizeof(Fr)<<"}\n";
   m.extra_bytes=std::max<std::uint64_t>(m.extra_bytes,planned);need(m.extra_bytes<=budget,"OPT3D extra RAM budget");

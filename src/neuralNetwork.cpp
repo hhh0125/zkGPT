@@ -14,6 +14,7 @@
 #include <polynomial.h>
 #include <circuit.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cerrno>
@@ -674,7 +675,8 @@ void neuralNetwork::create(prover &pr, bool merge, WitnessTimings *timings)
         pr.fc_input_id[i]=q_offset;
         // 
         auto first=layer_id;
-        fullyConnLayer(pr.C.circuit[layer_id], layer_id, fc.weight_start_id,q_offset,0);
+        fullyConnLayer(pr.C.circuit[layer_id], layer_id, fc.weight_start_id, q_offset, 0,
+                       pr.fc_real_row[i], pr.fc_real_col[i]);
         pr.C.circuit[first].fconn_weight_rows=pr.fc_real_col[i];
         pr.C.circuit[first].fconn_weight_columns=pr.fc_real_row[i];
         layerMeasure("fully_connected",first);
@@ -2338,7 +2340,7 @@ void neuralNetwork::softmax_layer_3(layer &circuit, i64 &layer_id,float SQ,float
     q_offset=orgsize+10+HEAD*2*len+4*HEAD*len*(len+1)/2+HEAD*len*HSIZE; 
 }
 
-void neuralNetwork::fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_id,  int x_offset, int x_layer)
+void neuralNetwork::fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_id, int x_offset, int x_layer, int real_inputs, int real_outputs)
 {
     i64 size = channel_out*len;
     initLayer(circuit, size, layerType::FCONN);
@@ -2350,7 +2352,8 @@ void neuralNetwork::fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_i
     const i64 activation_count=len*channel_in;
     const i64 weight_count=channel_out*channel_in;
     if (x_layer!=0 || x_offset<0 || first_fc_id<0 ||
-        activation_count<0 || weight_count<0)
+        activation_count<0 || weight_count<0 ||
+        real_inputs<=0 || real_inputs>channel_in || real_outputs<=0 || real_outputs>channel_out)
         throw std::invalid_argument("invalid FCONN committed-input mapping");
     circuit.ori_id_u.reserve(static_cast<std::size_t>(activation_count));
     circuit.ori_id_v.reserve(static_cast<std::size_t>(weight_count));
@@ -2374,17 +2377,21 @@ void neuralNetwork::fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_i
         namespace workers=zkgpt::r7::oneblock::detail;
         auto& pool=workers::nativeWorkers();
         constexpr std::size_t columns_per_tile=32;
-        const std::size_t tiles_per_row=(channel_out+columns_per_tile-1)/columns_per_tile;
+        // The parameter loader assigns zero to every padded weight explicitly.
+        // The entire padded output row still belongs to the circuit.
+        for(i64 row=0;row<len;++row)
+            std::fill(output+row*channel_out+real_outputs,output+(row+1)*channel_out,Fr(0));
+        const std::size_t tiles_per_row=(real_outputs+columns_per_tile-1)/columns_per_tile;
         workers::nativeRanges(len*tiles_per_row,pool,1,[&](std::size_t,std::size_t first,std::size_t last){
             for(auto tile=first;tile<last;++tile){
                 const auto row=tile/tiles_per_row;
                 const auto begin=(tile%tiles_per_row)*columns_per_tile;
-                const auto end=std::min(begin+columns_per_tile,std::size_t(channel_out));
+                const auto end=std::min(begin+columns_per_tile,std::size_t(real_outputs));
                 const auto* input=inputs+row*channel_in;
                 for(auto col=begin;col<end;++col){
                     Fr sum=0;
                     const auto* weight=weights+col*channel_in;
-                    for(int k=0;k<channel_in;++k)sum+=input[k]*weight[k];
+                    for(int k=0;k<real_inputs;++k)sum+=input[k]*weight[k];
                     output[row*channel_out+col]=sum;
                 }
             }
@@ -2581,66 +2588,82 @@ void neuralNetwork::readFconWeight(i64 first_fc_id,int real_r,int real_c,int id)
     matrix_storage_.at(id).reset(new int[count]);
     matrix_sizes_.at(id)=count;
     mat_values[id]=matrix_storage_.at(id).get();
-    std::fill(mat_values[id], mat_values[id] + channel_out * channel_in, 0);
 
-    std::string weight_path = get_fc_weight_path(id);
-    std::ifstream weight_file(weight_path, std::ios::binary);
-    std::vector<int32_t> raw_weights;
+    try {
+        std::string weight_path = get_fc_weight_path(id);
+        std::ifstream weight_file(weight_path, std::ios::binary);
+        std::vector<int32_t> raw_weights;
 
-    if (weight_file) {
-        int32_t rows = 0;
-        int32_t cols = 0;
-        weight_file.read(reinterpret_cast<char*>(&rows), sizeof(rows));
-        weight_file.read(reinterpret_cast<char*>(&cols), sizeof(cols));
+        if (weight_file) {
+            int32_t rows = 0;
+            int32_t cols = 0;
+            weight_file.read(reinterpret_cast<char*>(&rows), sizeof(rows));
+            weight_file.read(reinterpret_cast<char*>(&cols), sizeof(cols));
 
-        if (!weight_file) {
-            throw std::runtime_error("Failed to read weight header from " + weight_path);
+            if (!weight_file) {
+                throw std::runtime_error("Failed to read weight header from " + weight_path);
+            }
+            if (rows != real_c || cols != real_r) {
+                std::ostringstream err;
+                err << "GPT-2 FC weight shape mismatch in " << weight_path
+                    << ": file has [" << rows << ", " << cols << "]"
+                    << ", expected [" << real_c << ", " << real_r << "]";
+                throw std::runtime_error(err.str());
+            }
+
+            raw_weights.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+            weight_file.read(
+                reinterpret_cast<char*>(raw_weights.data()),
+                static_cast<std::streamsize>(raw_weights.size() * sizeof(int32_t))
+            );
+            if (!weight_file) {
+                throw std::runtime_error("Failed to read full weight payload from " + weight_path);
+            }
+        } else {
+            throw std::runtime_error(
+                "Cannot open GPT-2 FC weight file " + weight_path +
+                ". Run scripts/export_gpt2_fc_weights.py first, set ZKGPT_FC_WEIGHT_DIR, "
+                "debug fallback is disabled: missing parameters have no approved model identity."
+            );
         }
-        if (rows != real_c || cols != real_r) {
-            std::ostringstream err;
-            err << "GPT-2 FC weight shape mismatch in " << weight_path
-                << ": file has [" << rows << ", " << cols << "]"
-                << ", expected [" << real_c << ", " << real_r << "]";
-            throw std::runtime_error(err.str());
-        }
 
-        raw_weights.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
-        weight_file.read(
-            reinterpret_cast<char*>(raw_weights.data()),
-            static_cast<std::streamsize>(raw_weights.size() * sizeof(int32_t))
-        );
-        if (!weight_file) {
-            throw std::runtime_error("Failed to read full weight payload from " + weight_path);
+        auto* integers=mat_values[id];
+        const auto pack_rows=[&](std::size_t begin,std::size_t end){
+            std::int64_t maximum=0;
+            for(auto row=begin;row<end;++row){
+                auto* integer_row=integers+row*channel_in;
+                const auto field_row=val_0+row*channel_in;
+                const auto width=row<std::size_t(real_c)?std::size_t(real_r):0;
+                if(width){
+                    const auto* raw=raw_weights.data()+row*real_r;
+                    std::copy_n(raw,width,integer_row);
+                    for(std::size_t col=0;col<width;++col){
+                        const std::int64_t value=raw[col];
+                        field_row[col]=value;
+                        maximum=std::max(maximum,value<0?-value:value);
+                    }
+                }
+                std::fill(integer_row+width,integer_row+channel_in,0);
+                std::fill(field_row+width,field_row+channel_in,Fr(0));
+            }
+            return maximum;
+        };
+        if(r6_engineering_){
+            namespace workers=zkgpt::r7::oneblock::detail;
+            auto& pool=workers::nativeWorkers();
+            std::array<std::int64_t,workers::NativeWorkers::capacity> maxima{};
+            workers::nativeRanges(channel_out,pool,32,[&](std::size_t job,std::size_t begin,std::size_t end){
+                maxima[job]=pack_rows(begin,end);
+            });
+            track_val0_bits("fc_weight",*std::max_element(maxima.begin(),maxima.end()));
+        }else{
+            track_val0_bits("fc_weight",pack_rows(0,channel_out));
         }
-    } else {
-        throw std::runtime_error(
-            "Cannot open GPT-2 FC weight file " + weight_path +
-            ". Run scripts/export_gpt2_fc_weights.py first, set ZKGPT_FC_WEIGHT_DIR, "
-            "debug fallback is disabled: missing parameters have no approved model identity."
-        );
+    } catch (...) {
+        // The owned integer buffer remains visible to callers on a failed load.
+        std::fill_n(mat_values[id],count,0);
+        throw;
     }
-
-    for (i64 co = 0; co < channel_out; ++co)
-        for (i64 ci = 0; ci < channel_in; ++ci) 
-        {
-            if(co<real_c && ci<real_r)
-            {
-                
-                    //mat_values[id][co*channel_in+ci] = (rand() % 65) - 32;
-                    mat_values[id][co*channel_in+ci] = raw_weights[co*real_r+ci];
-                val_0[co*channel_in+ci]=mat_values[id][co*channel_in+ci];
-                track_val0_bits("fc_weight", mat_values[id][co*channel_in+ci]);
-            }
-            else
-            {
-                mat_values[id][co*channel_in+ci]=0;
-                val_0[co*channel_in+ci]=0;
-            }
-        }
-    // recordInput0Segment("fc_" + std::to_string(id) + "_weight",
-    //                     static_cast<size_t>(real_r) * static_cast<size_t>(real_c),
-    //                     static_cast<size_t>(channel_in) * static_cast<size_t>(channel_out),
-    //                     static_cast<size_t>(first_fc_id));
 }
 
 void neuralNetwork::prepareDecmpBit(i64 layer_id, i64 idx, i64 dcmp_id, i64 bit_shift) {

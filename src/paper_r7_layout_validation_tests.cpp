@@ -82,7 +82,7 @@ void streamingDifferential(){
   for(std::size_t j=0;j<seg.padded;++j){u[j]=Fr((seg.offset+j)*13+j*j+1);k[j]=Fr((seg.offset+j)*7+3);}
   original_u.push_back(std::move(u));original_k.push_back(std::move(k));
  }
- for(unsigned mask:{0u,1u,3u,7u,135u}){
+ for(bool defer:{false,true})for(unsigned mask:{0u,1u,3u,7u,135u}){
   const ui::Inputs inputs=[&](std::size_t k){
    const auto&v=original_u.at(k);
    if(k==1){
@@ -99,7 +99,7 @@ void streamingDifferential(){
   ui::PublicK state(segments,[&](std::size_t k,Fr*out,std::size_t count){
    std::copy_n(original_k.at(k).begin(),count,out);
   },{},"stream",n);
-  ui::FoldedU folded(n,segments,inputs,"stream");
+  ui::FoldedU folded(n,segments,inputs,"stream",defer);
   ui::detail::Workers workers(4);
   auto u=original_u,k=original_k;
   const ui::Factors provider=[&](std::size_t root,const ui::Consume& consume){
@@ -131,7 +131,7 @@ void streamingDifferential(){
    if(t<2 && (mask&ui::U3))
     need(metrics.u_span_elements && metrics.k_span_elements && !metrics.k_callback_calls && metrics.fused_wall>0,"fused span path not used");
    if(t==0 && (mask&ui::U3))need(metrics.mapping_calls==original_u.back().size()+2,"callback fallback lost coordinates");
-   const Fr challenge(t%3==0?0:t%3==1?1:37);
+   const Fr challenge(defer && t==0?11:t%3==0?0:t%3==1?1:37);
    auto*fold_workers=(mask&ui::F1)?&workers:nullptr;
    state.advance("stream",challenge,fold_workers);folded.advance("stream",challenge,inputs,fold_workers);
    auto fold=[&](auto&roots){for(auto&v:roots)if(v.size()>1){for(std::size_t j=0;j<v.size()/2;++j)v[j]=v[2*j]+challenge*(v[2*j+1]-v[2*j]);v.resize(v.size()/2);}};

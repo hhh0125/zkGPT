@@ -232,7 +232,7 @@ protected:
     void gelu_checker_layer2(layer &circuit, i64 &layer_id, int real_cn_out, int ea,int ca,int eb,int cb,int ec,int cc,int ed,int cd,int ex,int cx,int ey,int cy);
     void gelu_checker_layer3(layer &circuit, i64 &layer_id, int real_cn_out, int ea,int ca,int eb,int cb,int ec,int cc,int ed,int cd,int ex,int cx,int ey,int cy);
 
-    void fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_id, int x_offset,int x_layer);
+    void fullyConnLayer(layer &circuit, i64 &layer_id, i64 first_fc_id, int x_offset,int x_layer,int real_inputs,int real_outputs);
 
     static void printLayerInfo(const layer &circuit, i64 layer_id);
 

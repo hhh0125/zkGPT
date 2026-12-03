@@ -165,6 +165,70 @@ void parallelFolds(){
        parallel_k.metrics().mmap_live_bytes==serial_k.metrics().mmap_live_bytes &&
        parallel_k.metrics().unmapped_tail_bytes==serial_k.metrics().unmapped_tail_bytes,"parallel fold reclamation differs");
 }
+void replayFirstRound(){
+ const std::size_t width=1u<<16,domain=2*width;
+ const std::vector<Segment> segments{{0,width},{width,width}};
+ const auto build=[](std::size_t k,Fr* out,std::size_t count){
+  for(std::size_t j=0;j<count;++j)out[j]=Fr((k*71+j*13)%97);
+ };
+ PublicK retained(segments,PublicK::BuildInto(build),{},"retained",domain);
+ PublicK replay(segments,PublicK::BuildInto(build),{},"replay",domain,true);
+ unified::detail::Workers workers(4);
+ std::vector<Fr> point;
+ for(unsigned round=0;round<17;++round){
+  const auto expected_size=std::max(std::size_t(1),width>>round);
+  for(std::size_t k=0;k<segments.size();++k){
+   retained.withRootSpan(k,"retained",[&](const Fr* a,std::size_t n){
+    replay.withRootSpan(k,"replay",[&](const Fr* b,std::size_t m){
+     check(n==m && n==expected_size && std::equal(a,a+n,b),"replayed K differs from retained K");
+    });
+   });
+  }
+  if(round==0)check(replay.metrics().mmap_live_bytes==0,"first-round large K tiles remained mapped");
+  const Fr challenge=round==1?Fr(0):round==2?Fr(1):Fr(round+9);
+  retained.advance("retained",challenge,&workers);
+  replay.advance("replay",challenge,&workers);
+  point.push_back(challenge);
+ }
+ check(retained.endpoint("retained",point)==replay.endpoint("replay",point),"replayed K endpoint differs");
+ check(replay.metrics().rebuild_calls==2 && replay.metrics().unique_root_builds==2,"replay builds repeated after round zero");
+}
+void delayedUFold(){
+ const std::size_t domain=1u<<17;
+ const std::vector<Segment> segments{{0,65536},{65536,16},{65552,2},{65554,1}};
+ std::vector<std::vector<Fr>> originals;
+ for(auto segment:segments){
+  auto& values=originals.emplace_back();
+  for(std::size_t j=0;j<segment.padded;++j)values.emplace_back(3+j%37);
+ }
+ const Inputs inputs=[&](std::size_t k)->InputSpan{
+  const auto& values=originals.at(k);
+  if(k==1)return {nullptr,13,16,[&](std::size_t j){return values.at(j);},&values};
+  return {values.data(),values.size(),values.size()};
+ };
+ FoldedU retained(domain,segments,inputs,"retained-u");
+ FoldedU delayed(domain,segments,inputs,"delayed-u",true);
+ unified::detail::Workers workers(4);
+ std::vector<Fr> prefix;
+ for(unsigned round=0;round<17;++round){
+  retained.beginRound("retained-u",prefix,segments);
+  delayed.beginRound("delayed-u",prefix,segments);
+  for(std::size_t k=0;k<segments.size();++k){
+   const auto a=retained.span(k,"retained-u",prefix,inputs(k));
+   const auto b=delayed.span(k,"delayed-u",prefix,inputs(k));
+   if(round>=2)check(a.padded==b.padded && std::equal(a.data,a.data+a.padded,b.data),
+                    "two-challenge U materialization differs");
+   if(round==1)check(b.padded==segments[k].padded,"deferred U should still borrow unfolded source");
+  }
+  retained.completeRound("retained-u",prefix);
+  delayed.completeRound("delayed-u",prefix);
+  const Fr challenge=round%2?Fr(17):Fr(11);
+  retained.advance("retained-u",challenge,inputs,&workers);
+  delayed.advance("delayed-u",challenge,inputs,&workers);
+  if(!round)check(!delayed.cached() && delayed.metrics().live_bytes==0,"first U fold left derived storage");
+  prefix.push_back(challenge);
+ }
+}
 void borrowedUFolds(){
  const std::size_t n=1u<<18,stored=n-3;
  const std::vector<Segment> segments{{0,n}};
@@ -348,7 +412,7 @@ int main(int argc,char**argv){try{
   return 0;
  }
  if(argc==2 && std::string(argv[1])=="--f1-differential"){
-  parallelFolds();
+  parallelFolds();replayFirstRound();delayedUFold();
   check(mapped_live==0,"parallel fold leaked mappings");
   std::cout<<"PASS F1 serial/parallel U/K state and endpoint differential\n";
   return 0;

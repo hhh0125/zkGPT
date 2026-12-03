@@ -15,8 +15,8 @@ struct UFoldMetrics {
 class FoldedU {
  struct Impl;std::unique_ptr<Impl>p_;
  public:
- FoldedU(std::size_t,const std::vector<Segment>&,const Inputs&,const std::string&);
- FoldedU(const detail::ValidatedLayout&,const Inputs&,const std::string&);
+ FoldedU(std::size_t,const std::vector<Segment>&,const Inputs&,const std::string&,bool defer_first_fold=false);
+ FoldedU(const detail::ValidatedLayout&,const Inputs&,const std::string&,bool defer_first_fold=false);
  ~FoldedU();FoldedU(const FoldedU&)=delete;FoldedU&operator=(const FoldedU&)=delete;
  bool enabled()const;bool cached()const;
  void capture(std::size_t,std::size_t,const Fr*,std::size_t);std::size_t domain()const;

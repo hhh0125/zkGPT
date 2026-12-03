@@ -38,6 +38,9 @@ public:
 
     void sumcheckInitAll(const vector<F>::const_iterator &r_0_from_v);
     void sumcheckInit(const F &alpha_0, const F &beta_0);
+    // Begin the last real layer with already selected verifier points, after init().
+    void sumcheckInitFromOutputPoints(const vector<F>& g0, const vector<F>& g1,
+                                      const F& alpha_0, const F& beta_0);
     void sumcheckDotProdInitPhase1();
     void sumcheckInitPhase1(const F &relu_rou_0, u32 graph_layer=0);
     void sumcheckInitPhase2(u32 graph_layer=0);

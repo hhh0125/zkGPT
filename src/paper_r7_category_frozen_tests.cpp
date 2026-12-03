@@ -21,7 +21,7 @@ struct AuthenticationTestAccess {
   return c.categoryKernel(root,begin,count,rho,*c.category_auth_,mask,workers);
  }
  static void expandFixtureRoot(Commitments&c,std::size_t n){need(c.claims_.empty(),"synthetic K bounds before claims");c.roots_.at(0).spec.actual=n;}
- static std::optional<Fr>endpoint(Commitments&c,const std::vector<Fr>&q,const std::vector<Fr>&rho,bool profitable){return c.categoryKernelEndpoint(q,rho,*c.category_auth_,profitable);}
+ static std::optional<Fr>endpoint(Commitments&c,const std::vector<Fr>&q,const std::vector<Fr>&rho,bool profitable,unified::detail::Workers* workers=nullptr){return c.categoryKernelEndpoint(q,rho,*c.category_auth_,profitable,workers);}
  static void check(Commitments&c,std::size_t i,std::size_t n){const auto&p=c.category_auth_->claims.at(i);need(p.plan().frozen && p.ready && p.callback_calls==n && p.full_scans==1 && !c.claims_.at(i).map,"test single scan and released callback");}
  static void checkPrefrozen(Commitments&c,std::size_t i){
   const auto&p=c.category_auth_->claims.at(i);
@@ -90,7 +90,7 @@ void compare(bool file){Fixture f;Access::budget(*f.c,file?480:1u<<20,4u<<20);st
  need(*Access::endpoint(*f.c,q,{Fr(7)},false)==endpoint,"test endpoint reference");need(!Access::endpoint(*f.c,q,{Fr(7)},true),"test unprofitable endpoint remains optional");need(calls==128,"test callback never revisited");
  Access::invalidate(*f.c);rejects([&]{Access::k(*f.c,0,{Fr(7)});},"requires frozen mapping");rejects([&]{Access::tile(*f.c,0,0,13,{Fr(7)},k_all);},"requires frozen mapping");rejects([&]{Access::endpoint(*f.c,q,{Fr(7)},false);},"requires frozen mapping");
 }
-void fast(bool file){Fixture f;Access::budget(*f.c,file?480:1u<<20,4u<<20);std::size_t calls=0;auto c=claim(f,"fast",4096,[&](std::size_t j){++calls;if(file && j<64){auto at=(j*j+17*j)%39;return cl::Located{{std::uint32_t(at/13),std::uint32_t(at%13)},Fr(0),false};}return cl::Located{{std::uint32_t(j%2?2:0),4},Fr(0),false};});Access::add(*f.c,std::move(c));std::vector<Fr>q(6,Fr(3));Fr reference=0;auto w=r1::weights(std::vector<Fr>(12,Fr(2)));auto global=r1::weights(q);for(std::size_t j=0;j<4096;++j){auto at=(j*j+17*j)%39;auto z=file && j<64?(at/13==0?0:at/13==1?16:29)+at%13:(j%2?33u:4u);reference+=Fr(9)*w[j]*global[z];}need(std::string(Access::plan(*f.c,0).reason)==(file?"FROZEN_ROOT_FILE":"FROZEN_ROOT_RAM"),"fast endpoint storage path");auto endpoint=Access::endpoint(*f.c,q,{Fr(9)},true);need(endpoint && *endpoint==reference && calls==4096,"test carry/terminal fast blocks and no rescan");}
+void fast(bool file){Fixture f;Access::budget(*f.c,file?480:1u<<20,4u<<20);std::size_t calls=0;auto c=claim(f,"fast",4096,[&](std::size_t j){++calls;if(file && j<64){auto at=(j*j+17*j)%39;return cl::Located{{std::uint32_t(at/13),std::uint32_t(at%13)},Fr(0),false};}return cl::Located{{std::uint32_t(j%2?2:0),4},Fr(0),false};});Access::add(*f.c,std::move(c));std::vector<Fr>q(6,Fr(3));Fr reference=0;auto w=r1::weights(std::vector<Fr>(12,Fr(2)));auto global=r1::weights(q);for(std::size_t j=0;j<4096;++j){auto at=(j*j+17*j)%39;auto z=file && j<64?(at/13==0?0:at/13==1?16:29)+at%13:(j%2?33u:4u);reference+=Fr(9)*w[j]*global[z];}need(std::string(Access::plan(*f.c,0).reason)==(file?"FROZEN_ROOT_FILE":"FROZEN_ROOT_RAM"),"fast endpoint storage path");oneblock::unified::detail::Workers workers(2);auto endpoint=Access::endpoint(*f.c,q,{Fr(9)},true,&workers);need(endpoint && *endpoint==reference && calls==4096,"test carry/terminal fast blocks and no rescan");}
 void zeroStride(){
  Fixture f;std::size_t calls=0;
  auto location=[](std::size_t j){
@@ -551,10 +551,13 @@ void weightedFusion(){
  std::ostringstream log;
  auto* original=std::cerr.rdbuf(log.rdbuf());
  std::optional<Fr> actual;
- try{actual=Access::endpoint(*f.c,q,rho,false);}
+ oneblock::unified::detail::Workers workers(2);
+ try{actual=Access::endpoint(*f.c,q,rho,false,&workers);}
  catch(...){std::cerr.rdbuf(original);throw;}
  std::cerr.rdbuf(original);
- need(actual && *actual==expected,"fused weighted endpoint differential");
+ need(actual && *actual==expected && actual==Access::endpoint(*f.c,q,rho,false),
+      "parallel and serial weighted endpoints match dense reference");
+ need(log.str().find("\"workers\":2")!=std::string::npos,"weighted endpoint used two workers");
  need(log.str().find("\"shared_mapping_groups\":2")!=std::string::npos
       && log.str().find("\"shared_inner_groups\":1")!=std::string::npos,
       "expected one factorized group and one generic fused group");

@@ -129,7 +129,7 @@ struct Mask {
  }
 };
 }
-std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const std::array<ProductInputs,2>*inputs,const std::vector<Fr>*equality_point){
+std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&initial,const std::vector<Value>&factors,Random*rng,const std::string&role,const detail::ProductPairInputs*inputs,const std::vector<Fr>*equality_point){
  need(n && n<=(1u<<24) && !(n&(n-1)),"masked Product01 domain");
  if(equality_point)need(equality_point->size()==r1::log2exact(n),"masked equality metadata");
  need(!io.prover() || (rng && factors.size()==5),"masked Product01 witness boundary");
@@ -144,7 +144,7 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  std::vector<Fr>alpha{io.coin(role+"/batch-alpha/0"),io.coin(role+"/batch-alpha/1")};
  auto aggregate=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);io.bindReconstructed(role+"/aggregate-initial",encode(aggregate.handle));
  Mask mask(io,r1::log2exact(n),aggregate,rng,role+"/masked",measurement);
- std::vector<std::vector<Fr>>folded(5);std::vector<Fr>point;Fr equality_prefix=1;std::size_t current=n;unsigned round=0;
+ std::vector<std::vector<Fr>>folded(detail::shiftedLeaves(inputs)?3:5);std::vector<Fr>point;Fr equality_prefix=1;std::size_t current=n;unsigned round=0;
  while(current>1){
   perf5::RoundProfile profile(current,round,io.prover());
   Timer timer(measurement.seconds[4]);std::vector<Fr>coeff(4,Fr(0));
@@ -165,7 +165,7 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  std::vector<Hidden> ends;
  if(public_equality)ends.push_back(publicHidden(io,role+"/endpoint/0",r1::equality(*equality_point,point)));
  for(unsigned k=public_equality?1:0;k<5;++k){
-  const auto value=io.prover()?(n==1?factors[k](0):k==0 && equality_point?equality_prefix:folded[k][0]):Fr(0);
+  const auto value=io.prover()?detail::productEndpoint(n,k,factors,folded,inputs,equality_point,equality_prefix):Fr(0);
   ends.push_back(exchangeHidden(io,role+"/endpoint/"+std::to_string(k),value,rng));
  }
  if(public_equality){

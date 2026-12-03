@@ -1,6 +1,8 @@
 #include "paper_r7_classified_commitments.hpp"
 #include "paper_r7_public_k.hpp"
+#include "paper_r7_native_workers.hpp"
 #include "paper_r7_unified_workers.hpp"
+#include <atomic>
 #include "paper_r7_category_tiles.hpp"
 #include "paper_r7_k_terminal.hpp"
 #include "paper_r7_carry_terminal.hpp"
@@ -590,7 +592,10 @@ class Commitments::CategoryKernelPlan {
   if(total_coordinates)worker_load_ratio_peak_=std::max(worker_load_ratio_peak_,double(maximum_coordinates)*n/total_coordinates);
   m.kernel_wall+=categorySeconds(started);
   build_cpu_+=processCPU()-cpu;
-  if(indexed_ && k+1==roots_[root].first+roots_[root].count)clearIndex();
+  if(indexed_ && k+1==roots_[root].first+roots_[root].count){
+   clearIndex();
+   active_root_=std::size_t(-1);
+  }
  }
  void report()const{
   const auto file_reads=computed_.reads.blocks+index_reads_.blocks;
@@ -648,7 +653,7 @@ std::vector<Fr>Commitments::categoryKernel(std::size_t root,std::size_t begin,st
  if(crypto::opt2MetricsEnabled())std::cerr<<"CATEGORY_K_VECTOR_WRAPPER {\"elements\":"<<count<<",\"bytes\":"<<count*sizeof(Fr)<<",\"PublicK_initial_builder\":false}\n";
  return out;
 }
-std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,const std::vector<Fr>&rho,const Authentication&auth,bool require_profitable)const{
+std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,const std::vector<Fr>&rho,const Authentication&auth,bool require_profitable, unified::detail::Workers* workers)const{
  need(!category_failed_ && auth.session==session_ && auth.transcript.lock()==io_.transcriptOwner() && io_.session()==session_,"category endpoint prepared session");
  need(layout_.category_mode && q.size()<=32 && rho.size()==claims_.size() && auth.claims.size()==claims_.size(),"category endpoint dimensions");
  const auto started=CategoryClock::now();
@@ -658,7 +663,7 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
  std::uint64_t unique_coordinates=0,shared_groups=0,inner_groups=0,shared_blocks=0,global_weights=0;
  auto power=[](std::size_t n){return n && !(n&(n-1));};
  auto base=[&](std::size_t k){const auto&r=roots_.at(k).spec;need(r.category<5,"category endpoint root category");const auto&c=layout_.categories[r.category];need(r.category_offset<=c.actual && r.actual<=c.actual-r.category_offset,"category endpoint actual bounds");auto z=c.logical_offset+r.category_offset;need(z<=(std::size_t(1)<<q.size()) && r.actual<=(std::size_t(1)<<q.size())-z,"category endpoint global bounds");return z;};
- auto each=[&](const auto&group,const auto&consume){
+ auto each=[&](const auto&group,mapping::ReadMetrics& reads,std::uint64_t& visits,const auto&consume){
   const auto i=group.members.front();
   const auto&c=claims_[i];const auto&p=auth.claims[i];
   for(std::size_t root=0;root<roots_.size();++root){
@@ -667,9 +672,9 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
    const auto offset=base(root);
    p.plan().forRoot(root,auth.store,[&](const mapping::Run&r){
     validateRun(r,root,roots_[root].spec.actual,c.padded);
-    ++run_visits;
+    ++visits;
     consume(r,offset);
-   });
+   },&reads);
   }
  };
  // Split only the source's free-bit interval. Global alignment is unnecessary:
@@ -683,15 +688,47 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
    consume(j,offset+std::size_t(index),length,bits,length>=64);j+=length*r.logical_step;remaining-=length;index+=std::int64_t(length)*r.stride;
   }
  };
- for(const auto&group:groups.entries){
-  shared_groups+=group.members.size()>1;
-  each(group,[&](const mapping::Run&r,std::size_t offset){
-   total+=r.count*group.members.size();
-   unique_coordinates+=r.count;
+ const auto count_groups=groups.entries.size();
+ const auto participants=workers?std::min<std::size_t>(workers->count(),count_groups):std::size_t(count_groups!=0);
+ const auto runGroups=[&](const auto& work){
+  if(participants<=1){
+   for(std::size_t i=0;i<count_groups;++i)work(i);
+   return;
+  }
+  std::atomic<std::size_t> next{0};
+  workers->run(participants,[&](std::size_t){
+   for(auto i=next.fetch_add(1,std::memory_order_relaxed);i<count_groups;
+       i=next.fetch_add(1,std::memory_order_relaxed))work(i);
+  },true);
+ };
+ const auto recordReads=[&](const mapping::ReadMetrics& reads){
+  auth.store.read_bytes+=reads.bytes;
+  auth.store.read_blocks+=reads.blocks;
+ };
+ struct Scan {
+  mapping::ReadMetrics reads;
+  std::uint64_t visits=0,coordinates=0,eligible=0;
+ };
+ std::vector<Scan> scans(count_groups);
+ runGroups([&](std::size_t i){
+  const auto& group=groups.entries[i];
+  auto& scan=scans[i];
+  each(group,scan.reads,scan.visits,[&](const mapping::Run&r,std::size_t offset){
+   scan.coordinates+=r.count;
    chunks(r,offset,[&](std::size_t,std::size_t,std::size_t length,unsigned,bool use){
-    if(use)eligible+=length*group.members.size();
+    if(use)scan.eligible+=length;
    });
   });
+ });
+ for(std::size_t i=0;i<count_groups;++i){
+  const auto& scan=scans[i];
+  const auto size=groups.entries[i].members.size();
+  shared_groups+=size>1;
+  total+=scan.coordinates*size;
+  unique_coordinates+=scan.coordinates;
+  eligible+=scan.eligible*size;
+  run_visits+=scan.visits;
+  recordReads(scan.reads);
  }
  if(require_profitable && (eligible<1024 || eligible*4<total*3)){
   std::cerr<<"CATEGORY_K_ENDPOINT {\"admitted\":false,\"basis\":\"POWER_STRIDE_CARRY_BORROW-v2\",\"eligible_coordinates\":"<<eligible
@@ -702,12 +739,22 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
  constexpr std::size_t weight_limit=8u<<20;
  std::size_t weight_peak=global.bytes();
  Fr out=0;
- for(const auto&group:groups.entries){
+ struct Endpoint {
+  mapping::ReadMetrics reads;
+  Fr value=0;
+  std::size_t weight_bytes=0;
+  std::uint64_t visits=0,fast=0,enumerated=0,blocks=0,shared_blocks=0,global_weights=0;
+  bool factored=false,admitted=true;
+ };
+ std::vector<Endpoint> endpoints(count_groups);
+ runGroups([&](std::size_t group_index){
+  const auto& group=groups.entries[group_index];
+  auto& result=endpoints[group_index];
   const auto count=group.members.size();
   auto factor=CategoryWeightGroups::factor(group,claims_,rho,(weight_limit-global.bytes())/2);
   const auto&point=claims_[group.members.front()].point;
   const bool factored=!factor.inner.empty();
-  inner_groups+=factored;
+  result.factored=factored;
   std::vector<Fr> inner_point;
   if(factored)inner_point.assign(point.begin(),point.begin()+group.prefix);
   TerminalBasis inner_aligned(inner_point,q);
@@ -727,8 +774,8 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
      const auto bits=claims_[i].point.size(),half=bits/2;
      const auto bytes=((std::size_t(1)<<half)+(std::size_t(1)<<(bits-half)))*sizeof(Fr);
      if(bytes>weight_limit-resident){
-      std::cerr<<"CATEGORY_K_ENDPOINT {\"admitted\":false,\"reason\":\"public weight workspace budget\"}\n";
-      return std::nullopt;
+      result.admitted=false;
+      return;
      }
      scratch.push_back(std::make_unique<Weights>(claims_[i].point));
      resident+=scratch.back()->bytes();
@@ -736,8 +783,8 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
     }
    }
   }
-  weight_peak=std::max(weight_peak,resident);
-  each(group,[&](const mapping::Run&r,std::size_t offset){
+  result.weight_bytes=resident;
+  each(group,result.reads,result.visits,[&](const mapping::Run&r,std::size_t offset){
    chunks(r,offset,[&](std::size_t j,std::size_t z,std::size_t length,unsigned bits,bool use){
     if(use){
      const bool simple=r.logical_step==1 && (r.stride==0 || (r.stride==1 && !(z&(length-1))));
@@ -745,26 +792,26 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
       const auto inner=j&(factor.inner.size()-1);
       const auto basis=simple?inner_aligned.block(inner,z,bits,r.stride==0)
                              :inner_carry.block(inner,z,bits,r.logical_step,r.stride);
-      out+=factor.outer[j>>group.prefix]*basis;
-      ++shared_blocks;
+      result.value+=factor.outer[j>>group.prefix]*basis;
+      ++result.shared_blocks;
      }else{
       for(std::size_t k=0;k<count;++k)
-       out+=rho[group.members[k]]*(simple?aligned[k].block(j,z,bits,r.stride==0)
+       result.value+=rho[group.members[k]]*(simple?aligned[k].block(j,z,bits,r.stride==0)
                                        :carry[k].block(j,z,bits,r.logical_step,r.stride));
      }
-     fast+=length*count;++blocks;
+     result.fast+=length*count;++result.blocks;
      return;
     }
-    enumerated+=length*count;global_weights+=length;
+    result.enumerated+=length*count;result.global_weights+=length;
     std::int64_t index=std::int64_t(z);
     if(factored){
      for(std::size_t k=0;k<length;++k,j+=r.logical_step,index+=r.stride)
-      out+=factor.at(j,group.prefix)*global.at(std::size_t(index));
+      result.value+=factor.at(j,group.prefix)*global.at(std::size_t(index));
      return;
     }
     if(count==1){
      weights[0]->scaled(j,length,rho[group.members[0]],[&](const Fr&value){
-      out+=value*global.at(std::size_t(index));index+=r.stride;
+      result.value+=value*global.at(std::size_t(index));index+=r.stride;
      },r.logical_step);
      return;
     }
@@ -778,11 +825,29 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
        ++at;
       },r.logical_step);
      }
-     for(std::size_t k=0;k<n;++k,index+=r.stride)out+=accum[k]*global.at(std::size_t(index));
+     for(std::size_t k=0;k<n;++k,index+=r.stride)result.value+=accum[k]*global.at(std::size_t(index));
      j+=n*r.logical_step;left-=n;
     }
    });
   });
+ });
+ bool admitted=true;
+ for(const auto& result:endpoints){
+  recordReads(result.reads);
+  admitted=admitted && result.admitted;
+  out+=result.value;
+  run_visits+=result.visits;
+  inner_groups+=result.factored;
+  fast+=result.fast;
+  enumerated+=result.enumerated;
+  blocks+=result.blocks;
+  shared_blocks+=result.shared_blocks;
+  global_weights+=result.global_weights;
+  weight_peak=std::max(weight_peak,result.weight_bytes);
+ }
+ if(!admitted){
+  std::cerr<<"CATEGORY_K_ENDPOINT {\"admitted\":false,\"reason\":\"public weight workspace budget\"}\n";
+  return std::nullopt;
  }
  need(weight_peak<=weight_limit,"category endpoint public weight tables bound");
  auth_metrics_.endpoint_fast_coordinates+=fast;auth_metrics_.endpoint_fast_blocks+=blocks;
@@ -791,7 +856,9 @@ std::optional<Fr>Commitments::categoryKernelEndpoint(const std::vector<Fr>&q,con
   <<",\"unique_mapping_templates\":"<<groups.entries.size()<<",\"shared_mapping_groups\":"<<shared_groups<<",\"shared_inner_groups\":"<<inner_groups
   <<",\"shared_inner_blocks\":"<<shared_blocks<<",\"mapping_run_visits\":"<<run_visits
   <<",\"actual_mapping_coordinates_visited\":"<<unique_coordinates<<",\"destination_weight_evaluations\":"<<global_weights
-  <<",\"additional_endpoint_weight_table_peak_bytes\":"<<weight_peak<<",\"K_dense_array_bytes\":0,\"wall_seconds\":"<<categorySeconds(started)
+  <<",\"workers\":"<<participants
+  <<",\"additional_endpoint_weight_table_peak_bytes\":"<<weight_peak
+  <<",\"parallel_retained_weight_table_bound_bytes\":"<<global.bytes()+participants*(weight_peak-global.bytes())<<",\"K_dense_array_bytes\":0,\"wall_seconds\":"<<categorySeconds(started)
   <<",\"cpu_seconds\":"<<processCPU()-cpu<<"}\n";
  return out;
 }
@@ -854,7 +921,17 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
  auto initial=combine(session_,"CategoryInput/initial",values,declarationRho);initial.value-=bias;initial.handle.point-=scalarCommit(bias,Fr(0));bindPublic(io_,"CategoryInput/initial",encode(initial.handle));
  auto kernel=std::make_unique<CategoryKernelPlan>(*this,plan,rho,auth,u_options.optimization,workers.get());
  auto generate=[&](std::size_t k,Fr*out,std::size_t count){kernel->tile(k,out,count);};
- std::unique_ptr<ui::PublicK>state;if(io_.prover())state=std::make_unique<ui::PublicK>(segments,generate,ui::KBudget::environment(),session_,single_pc_->plan().domain);
+ std::unique_ptr<ui::PublicK> state;
+ if(io_.prover()){
+  bool replay=false;
+  if(const auto* mode=std::getenv("ZKGPT_K_REPLAY_ROUND_ZERO")){
+   const std::string_view value(mode);
+   need(value=="0" || value=="1","invalid ZKGPT_K_REPLAY_ROUND_ZERO");
+   replay=value=="1";
+  }
+  state=std::make_unique<ui::PublicK>(segments,generate,ui::KBudget::environment(),session_,
+                                      single_pc_->plan().domain,replay);
+ }
  ui::Factors factors;ui::Inputs inputs;if(io_.prover()){
   factors=[&](std::size_t k,const ui::Consume&consume){const auto&t=plan.at(k);auto a=[&,root=t.root,begin=t.begin](std::size_t j){return roots_[root].value(begin+j);};state->withRoot(k,session_,[&](const Value&b){consume(a,b);});};
   inputs=[&](std::size_t k){
@@ -880,7 +957,7 @@ void Commitments::authenticateCategoryInput(const std::vector<Fr>&x){
   };
  }
  bool fast_endpoint=true;if(const auto*v=std::getenv("ZKGPT_CATEGORY_K_ENDPOINT")){std::string text(v);need(text=="0" || text=="1","category K endpoint switch");fast_endpoint=text=="1";}
- auto endpoint=[&](const std::vector<Fr>&q){auto endpoint_started=std::chrono::steady_clock::now();++auth_metrics_.endpoint_calls;auto compute=[&]()->Fr{if(fast_endpoint){auto out=categoryKernelEndpoint(q,rho,auth);if(out)return *out;}Fr out=0;for(std::size_t k=0;k<plan.size();++k){const auto&t=plan.at(k);std::vector<Fr>v(t.segment.padded);generate(k,v.data(),v.size());auto width=v.size();unsigned j=0;for(;width>1;width/=2,++j)for(std::size_t a=0;a<width/2;++a)v[a]=v[2*a]+q[j]*(v[2*a+1]-v[2*a]);out+=ui::selector(segments[k],q)*v[0];}return out;};auto result=compute();auth_metrics_.endpoint_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-endpoint_started).count();return result;};
+ auto endpoint=[&](const std::vector<Fr>&q){auto endpoint_started=std::chrono::steady_clock::now();++auth_metrics_.endpoint_calls;auto compute=[&]()->Fr{if(fast_endpoint){auto& endpoint_workers=oneblock::detail::nativeWorkers();auto out=categoryKernelEndpoint(q,rho,auth,true,&endpoint_workers);if(out)return *out;}Fr out=0;for(std::size_t k=0;k<plan.size();++k){const auto&t=plan.at(k);std::vector<Fr>v(t.segment.padded);generate(k,v.data(),v.size());auto width=v.size();unsigned j=0;for(;width>1;width/=2,++j)for(std::size_t a=0;a<width/2;++a)v[a]=v[2*a]+q[j]*(v[2*a+1]-v[2*a]);out+=ui::selector(segments[k],q)*v[0];}return out;};auto result=compute();auth_metrics_.endpoint_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-endpoint_started).count();return result;};
  auto reduced=ui::reduce(io_,single_pc_->plan().domain,segments,initial,factors,endpoint,rng_,"UnifiedInput/sumcheck",state.get(),inputs,workers.get());if(state)state->report();state.reset();kernel->report();kernel.reset();
  single::open(io_,*single_pc_,{reduced.point,reduced.endpoints[0].handle},x,io_.prover()?&*single_secret_:nullptr,io_.prover()?&reduced.endpoints[0]:nullptr,rng_,"UnifiedInput/opening/C_U");
  Writer done;done.text(categoryInputSuite());done.text("public/X-committed-consistency");done.number(category_declarations_.size());bindPublic(io_,"CategoryInput/all-claims-authenticated",done.b);io_.coin("CategoryInput/all-claims-authenticated/ack");authenticated_=true;
