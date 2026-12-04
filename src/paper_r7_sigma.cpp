@@ -175,7 +175,7 @@ void SigmaBatchQueue::finish(const IO& io){
           <<",\"commitment_merges\":"<<commitment_merges_<<"}\n";
 }
 
-void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
+static void runSigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng,bool public_equality_terminal){
  const bool fixed_base=optimizedFixedBase() && !io.prover();
  const auto& options=batchOptions();
  need(!fixed_base || options.mode==BatchMode::Baseline,"Sigma batching and fixed-base options are exclusive");
@@ -227,7 +227,11 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
       const auto relative=i-s.handles.size(),product=relative/3,term=relative%3;
       const auto& mask=mulmasks[product];
       if(term==2){
-       points[i]=s.handles[s.products[product][0]].point*mask[2]+params.hiding*mask[4];
+       if(public_equality_terminal){
+        G1 bases[]{s.handles[s.products[product][0]].point,params.hiding};
+        const Fr exponents[]{mask[2],mask[4]};
+        G1::mulVec(points[i],bases,exponents,2);
+       }else points[i]=s.handles[s.products[product][0]].point*mask[2]+params.hiding*mask[4];
        continue;
       }
       scalars=mask.data()+2*term;
@@ -236,14 +240,27 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
      G1::mulVec(points[i],bases,scalars,2);
     }
    },true);
-   const auto commitments=s.handles.size()+2*s.products.size();
+   const auto commitments=s.handles.size()+(public_equality_terminal?3:2)*s.products.size();
    auto& counters=metrics();
    counters.msm_calls+=commitments;counters.msm_terms+=2*commitments;
    counters.max_msm=std::max<std::uint64_t>(counters.max_msm,2);
    for(std::size_t i=0;i<count;++i)first.point(points[i]);
   }else{
    for(std::size_t i=0;i<s.handles.size();++i){masks.push_back({rng->scalar(),rng->scalar()});first.point(scalarCommit(masks.back()[0],masks.back()[1]));}
-   for(auto&p:s.products){std::array<Fr,5>b;for(auto&x:b)x=rng->scalar();mulmasks.push_back(b);first.point(scalarCommit(b[0],b[1]));first.point(scalarCommit(b[2],b[3]));auto pp=parameters(1);first.point(s.handles[p[0]].point*b[2]+pp.hiding*b[4]);}
+   for(const auto& product:s.products){
+    std::array<Fr,5> b;
+    for(auto& x:b)x=rng->scalar();
+    mulmasks.push_back(b);
+    first.point(scalarCommit(b[0],b[1]));
+    first.point(scalarCommit(b[2],b[3]));
+    const auto params=parameters(1);
+    const auto& left=s.handles[product[0]].point;
+    if(public_equality_terminal){
+     G1 bases[]{left,params.hiding};
+     const Fr exponents[]{b[2],b[4]};
+     first.point(msm(bases,exponents,2));
+    }else first.point(left*b[2]+params.hiding*b[4]);
+   }
   }
  }
  auto bytes=io.message(s.role+"/first-masks",first.b);Reader read{bytes};std::vector<G1>A;std::vector<std::array<G1,3>>M;
@@ -256,7 +273,13 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
  if(profile){part.reset();part.emplace("Sigma/linear-and-challenges",s.role,s.linear.size());}
  std::vector<Fr>weights;if(perf6::messages)weights.reserve(s.linear.size());for(std::size_t i=0;i<s.linear.size();++i)weights.push_back(io.coin(s.role+"/rho/"+std::to_string(i)));
  G1 residual;residual.clear();Fr blind=0;
- for(std::size_t i=0;i<s.linear.size();++i)for(std::size_t j=0;j<s.handles.size();++j){auto a=weights[i]*s.linear[i][j];if(io.prover())blind+=w->at(j).blind*a;else residual+=s.handles[j].point*a;}
+ if(io.prover() || !public_equality_terminal){
+  for(std::size_t i=0;i<s.linear.size();++i)for(std::size_t j=0;j<count;++j){
+   const auto a=weights[i]*s.linear[i][j];
+   if(io.prover())blind+=w->at(j).blind*a;
+   else residual+=s.handles[j].point*a;
+  }
+ }
  Fr mask=0;Writer compressed;if(io.prover()){mask=rng->scalar();compressed.point(parameters(1).hiding*mask);}
  bytes=io.message(s.role+"/linear-mask-B",compressed.b);G1 B;if(!io.prover()){Reader rb{bytes};B=rb.point();rb.end();}auto c=io.coin(s.role+"/shared-c");
  if(profile){part.reset();part.emplace("Sigma/responses",s.role,count);}
@@ -337,7 +360,21 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
  }else for(std::size_t i=0;i<count;++i)
   check(s.handles[i].point,A[i],handle_responses[i][0],handle_responses[i][1],"R7 Sigma representation equation failed");
  if(profile){part.reset();part.emplace("Sigma/linear-equation",s.role,s.linear.size());}
- need(params.hiding*z==B+residual*c,"R7 Sigma compressed linear relation failed");
+ if(public_equality_terminal){
+  // Move c into the public coefficients. Each terminal has one row with
+  // at most three nonzero entries (two products and the previous claim).
+  need(s.linear.size()==1 && count<=7,"R7 public equality terminal shape");
+  G1 bases[8]{params.hiding};
+  Fr exponents[8]{z};
+  std::size_t terms=1;
+  const Fr scale=-c*weights.front();
+  for(std::size_t j=0;j<count;++j){
+   if(s.linear.front()[j].isZero())continue;
+   bases[terms]=s.handles[j].point;
+   exponents[terms++]=scale*s.linear.front()[j];
+  }
+  need(msm(bases,exponents,terms)==B,"R7 Sigma compressed linear relation failed");
+ }else need(params.hiding*z==B+residual*c,"R7 Sigma compressed linear relation failed");
  if(profile){part.reset();part.emplace("Sigma/product-equations",s.role,s.products.size());}
  for(std::size_t i=0;i<s.products.size();++i){
   auto idx=s.products[i];const auto& v=product_responses[i];
@@ -353,4 +390,12 @@ void sigma(IO&io,const Relations&s,const std::vector<Hidden>*w,Random*rng){
   need(evaluate(bases,scalars)==M[i][2],"R7 product Sigma multiplication equation failed");
  }
 }
+void sigma(IO& io,const Relations& s,const std::vector<Hidden>* w,Random* rng){
+ runSigma(io,s,w,rng,false);
+}
+void publicEqualitySigma(IO& io,const Relations& s,const std::vector<Hidden>* w,Random* rng){
+ runSigma(io,s,w,rng,true);
+}
+
+
 }

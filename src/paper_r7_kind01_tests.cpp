@@ -196,6 +196,48 @@ void arithmeticTest(){
  std::cout<<"PASS arithmetic seed=20261117 evaluation_checks="<<checks<<" coefficients/five-folds/weights BN254 Fr\n";
 }
 #ifndef KIND01_REFERENCE
+void fusionTest(std::size_t n,bool timing){
+ need(n>=8 && n<=(1u<<22) && !(n&(n-1)),"fusion fixture width");
+ std::mt19937_64 random(20261203);
+ std::vector<Fr> rho(r1::log2exact(n)),read(2*n),write(2*n);
+ for(auto& v:rho)v=Fr(random());
+ for(auto& v:read)v=Fr(random());
+ for(auto& v:write)v=Fr(random());
+ const auto weights=r1::weights(std::vector<Fr>(rho.begin()+1,rho.end()));
+ const std::array<Fr,2> alpha{Fr(7),Fr(19)};
+ const std::vector<Value> factors;
+ for(bool leaf:{false,true}){
+  const detail::ProductPairInputs inputs{weights,read,leaf?nullptr:&write};
+  std::vector<std::vector<Fr>> source(leaf?3:5);
+  Fr prefix=1;
+  for(std::size_t width=n,round=0;width>=4;width/=2,++round){
+   if(timing && round>=2)break;
+   const Fr challenge=round==0?Fr(17):round%2==1?Fr(0):Fr(1);
+   for(unsigned trial=0;trial<(timing?6u:1u);++trial){
+    auto separate=source,fused=source;
+    Fr old_prefix=prefix,new_prefix=prefix;
+    polynomial::Cubic<Fr> reference,result;
+    double separate_seconds=0,fused_seconds=0;
+    const auto run=[&](bool fuse){
+     const auto start=Clock::now();
+     if(fuse){
+      result=detail::fuseProductRound(width,round,challenge,fused,inputs,alpha,rho[round],rho[round+1],new_prefix);
+      fused_seconds=seconds(start);
+     }else{
+      detail::foldBatchedProductRound(width,round,challenge,factors,separate,&inputs,&rho[round],old_prefix);
+      reference=detail::batchProductRound(width/2,round+1,factors,separate,&inputs,alpha,&rho[round+1],old_prefix);
+      separate_seconds=seconds(start);
+     }
+    };
+    run(trial%2);run(!(trial%2));
+    need(old_prefix==new_prefix && reference==result && separate==fused,"fold + next polynomial differential");
+    if(timing)std::cout<<"fusion,"<<(leaf?"leaf":"regular")<<','<<width<<','<<round<<','<<detail::nativeWorkers().count()<<','<<trial<<','<<separate_seconds<<','<<fused_seconds<<'\n';
+    if(trial+1==(timing?6u:1u)){source=std::move(separate);prefix=old_prefix;}
+   }
+  }
+ }
+ std::cout<<"PASS fusion differential"<<'\n';
+}
 void pairedLeafDifferential(){
  std::size_t round_checks=0,endpoint_checks=0;
  for(const std::size_t n:{1u,2u,4u,16u,8192u}){
@@ -554,6 +596,7 @@ int main(int argc,char**argv){try{
  if(mode=="productbench" || mode=="productverify"){need(argc==4,"productbench/productverify n proof-path");productBench(n,argv[3],mode=="productverify");return 0;}
 #ifndef KIND01_REFERENCE
  if(mode=="paired-leaf-differential"){pairedLeafDifferential();return 0;}
+ if(mode=="fusion-differential" || mode=="fusionbench"){fusionTest(n,mode=="fusionbench");return 0;}
  if(mode=="kernelbench"){kernelBenchmark(n);return 0;}
  if(mode=="scaling-differential"){parallelArithmeticTest(n);return 0;}
  if(mode=="source-mle-differential"){sourceMLEDifferential();return 0;}

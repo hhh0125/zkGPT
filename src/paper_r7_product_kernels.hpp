@@ -129,6 +129,27 @@ polynomial::Cubic<Fr> singleProductCoefficients(std::size_t width,const Load& lo
  },9,11,0,0,product_single_polynomial_minimum);
 }
 
+inline polynomial::Cubic<Fr> finishBlendedProduct(const std::array<Fr,6>& sums,
+    const std::array<Fr,2>& alpha,const Fr& rho,const Fr& equality_prefix){
+  const polynomial::Quadratic<Fr> left{sums[0],sums[1],sums[2]},right{sums[3],sums[4],sums[5]};
+  auto blended=polynomial::blend(left,right,alpha);
+  blended[1]-=blended[0];
+  blended[1]-=blended[2];
+  const Fr constant=Fr(1)-rho;
+  return polynomial::convolve(blended,equality_prefix*constant,equality_prefix*(rho-constant));
+}
+
+inline polynomial::Cubic<Fr> finishShiftedProduct(const std::array<Fr,5>& sums,
+    const std::array<Fr,2>& alpha,const Fr& rho,const Fr& equality_prefix){
+ const Fr both=alpha[0]+alpha[1];
+ const Fr at_zero=both*sums[0]+alpha[0]*sums[3];
+ const Fr at_one=both*sums[1]+alpha[0]*sums[4];
+ const Fr leading=both*sums[2];
+ const Fr low=Fr(1)-rho;
+ return polynomial::convolve<Fr>({at_zero,at_one-at_zero-leading,leading},
+                                 equality_prefix*low,equality_prefix*(rho-low));
+}
+
 template<class Load>
 polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& load,const std::array<Fr,2>& alpha,
                                                const Fr* rho,NativeWorkers& workers,const Fr& equality_prefix=Fr(1),
@@ -147,12 +168,7 @@ polynomial::Cubic<Fr> batchProductCoefficients(std::size_t width,const Load& loa
     sum[3*b+2]+=shared*((a1-a)*(b1-b0));
    }
   },12,compact_equality?10:11,14,9,product_polynomial_minimum);
-  const polynomial::Quadratic<Fr> left{sums[0],sums[1],sums[2]},right{sums[3],sums[4],sums[5]};
-  auto blended=polynomial::blend(left,right,alpha);
-  blended[1]-=blended[0];
-  blended[1]-=blended[2];
-  const Fr constant=Fr(1)-*rho;
-  return polynomial::convolve(blended,equality_prefix*constant,equality_prefix*(*rho-constant));
+  return finishBlendedProduct(sums,alpha,*rho,equality_prefix);
  }
  if(rho){
   const auto sums=reduceProductPairs<6>(width/2,workers,[&](auto& sum,std::size_t i){
@@ -388,13 +404,7 @@ polynomial::Cubic<Fr> shiftedLeafCoefficients(std::size_t width,const Load& load
   sum[3]+=weight*(l+r+one);
   sum[4]+=weight*(l1+r1+one);
  },8,compact?11:12,13,9,product_polynomial_minimum);
- const Fr both=alpha[0]+alpha[1];
- const Fr at_zero=both*sums[0]+alpha[0]*sums[3];
- const Fr at_one=both*sums[1]+alpha[0]*sums[4];
- const Fr leading=both*sums[2];
- const Fr low=one-rho;
- return polynomial::convolve<Fr>({at_zero,at_one-at_zero-leading,leading},
-                                 equality_prefix*low,equality_prefix*(rho-low));
+ return finishShiftedProduct(sums,alpha,rho,equality_prefix);
 }
 
 // Public Equality factors over the unbound bits. In compact storage
@@ -464,4 +474,114 @@ inline void foldBatchedProductRound(std::size_t width,unsigned round,const Fr& c
   if(auto* metrics=perf5::context){metrics->fold_mul+=2;metrics->fold_add+=3;}
  }
 }
+inline bool productFusionEnabled(){
+ static const bool enabled=[]{
+  const char* value=std::getenv("ZKGPT_PRODUCT01_FUSION");
+  const std::string_view mode=value?value:"1";
+  crypto::need(mode=="0" || mode=="1","invalid ZKGPT_PRODUCT01_FUSION");
+  return mode=="1";
+ }();
+ return enabled;
+}
+
+// Compact equality stores one suffix weight per child pair. For pair j of the
+// next polynomial, all required inputs are contiguous within each factor.
+// Each later-round worker initially writes into the front half of its input
+// partition. A short sequence of disjoint block copies compacts those runs.
+template<bool Leaf,bool First>
+polynomial::Cubic<Fr> fusedProductPairs(std::size_t width,const Fr& challenge,
+    std::vector<std::vector<Fr>>& folded,const ProductPairInputs& inputs,
+    const std::array<Fr,2>& alpha,const Fr& next_rho,const Fr& prefix){
+ constexpr unsigned children=Leaf?2:4, coefficients=Leaf?5:6;
+ const auto pairs=width/4;
+ if constexpr(First){
+  folded[0].resize(pairs);
+  for(unsigned k=1;k<=children;++k)folded[k].resize(2*pairs);
+ }
+ auto& workers=nativeWorkers();
+ std::array<ProductPartial<coefficients>,NativeWorkers::capacity> partial;
+ const Fr one=1;
+ const auto used=productRanges(pairs,workers,product_polynomial_minimum,perf5::Kernel::BatchPolynomial,
+    [&](std::size_t worker,std::size_t first,std::size_t last){
+   auto& sum=partial[worker].coefficients;
+   const auto offset=First?0:first;
+   for(std::size_t j=first;j<last;++j){
+    const auto& eq=First?inputs.equality:folded[0];
+    const Fr weight=eq[2*j]+eq[2*j+1];
+    folded[0][offset+j]=weight;
+    for(unsigned child=0;child<children;child+=2){
+     const auto fold_child=[&](unsigned side,std::size_t output){
+      const auto k=1+child+side;
+      Fr x,y;
+      if constexpr(First){
+       const auto& source=(Leaf || child==2)?inputs.read:*inputs.write;
+       x=source[4*output+side];y=source[4*output+2+side];
+      }else{
+       x=folded[k][2*output];y=folded[k][2*output+1];
+      }
+      const Fr value=x+challenge*(y-x);
+      folded[k][2*offset+output]=value;
+      return value;
+     };
+     const Fr left=fold_child(0,2*j),right=fold_child(1,2*j);
+     const Fr left1=fold_child(0,2*j+1),right1=fold_child(1,2*j+1);
+     const auto k=3*(child/2);
+     sum[k]+=weight*(left*right);
+     sum[k+1]+=weight*(left1*right1);
+     sum[k+2]+=weight*((left1-left)*(right1-right));
+     if constexpr(Leaf){
+      sum[3]+=weight*(left+right+one);
+      sum[4]+=weight*(left1+right1+one);
+     }
+    }
+   }
+  });
+ if(used>1 && perf5::context)perf5::context->parallel_fold_jobs+=used;
+ if constexpr(!First){
+  const auto block=pairs/used;
+  for(unsigned group=1;group<used;group*=2){
+   // Destination partitions [group,2*group) lie below the new source band.
+   productDispatch((1+2*children)*group*block,group,workers,perf5::Kernel::LaterFold,[&](std::size_t lane){
+    const auto part=group+lane;
+    for(unsigned k=0;k<=children;++k){
+     const auto count=k?2*block:block;
+     auto* out=folded[k].data()+part*count;
+     std::copy_n(folded[k].data()+2*part*count,count,out);
+    }
+   });
+   if(group>1 && perf5::context)perf5::context->parallel_fold_jobs+=group;
+  }
+  folded[0].resize(pairs);
+  for(unsigned k=1;k<=children;++k)folded[k].resize(2*pairs);
+ }
+ auto& sum=partial[0].coefficients;
+ for(unsigned k=1;k<used;++k)for(unsigned c=0;c<coefficients;++c)sum[c]+=partial[k].coefficients[c];
+ if(auto* m=perf5::context){
+  m->poly_mode=3;m->a2_calls+=2;m->a2_pairs+=2*pairs;
+  ++m->poly_rounds;m->poly_pairs+=pairs;
+  m->poly_mul+=(Leaf?8:12)*pairs+(Leaf?13:14);
+  m->poly_add+=(Leaf?11:10)*pairs+9+coefficients*(used-1);
+  m->poly_workers=std::max(m->poly_workers,used);
+  if(used>1)++m->parallel_poly_rounds;
+  m->fold_mul+=2*children*pairs+2;m->fold_add+=(4*children+1)*pairs+3;
+  if constexpr(First){m->c2_fold_calls+=2;m->c2_fold_pairs+=width;}
+ }
+ if constexpr(Leaf)return finishShiftedProduct(sum,alpha,next_rho,prefix);
+ else return finishBlendedProduct(sum,alpha,next_rho,prefix);
+}
+
+inline polynomial::Cubic<Fr> fuseProductRound(std::size_t width,unsigned round,const Fr& challenge,
+    std::vector<std::vector<Fr>>& folded,const ProductPairInputs& inputs,const std::array<Fr,2>& alpha,
+    const Fr& rho,const Fr& next_rho,Fr& prefix){
+ perf5::Scope folding(perf5::Fold);
+ perf5::Scope round_time(round?perf5::FoldLater:perf5::FoldFirst);
+ const Fr low=Fr(1)-rho;
+ prefix*=low+challenge*(rho-low);
+ if(shiftedLeaves(&inputs))
+  return round?fusedProductPairs<true,false>(width,challenge,folded,inputs,alpha,next_rho,prefix)
+              :fusedProductPairs<true,true>(width,challenge,folded,inputs,alpha,next_rho,prefix);
+ return round?fusedProductPairs<false,false>(width,challenge,folded,inputs,alpha,next_rho,prefix)
+             :fusedProductPairs<false,true>(width,challenge,folded,inputs,alpha,next_rho,prefix);
+}
+
 }

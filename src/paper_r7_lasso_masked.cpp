@@ -50,16 +50,15 @@ void publicEqualityTerminal(IO& io,const Hidden& previous,const std::vector<Hidd
  coefficients.push_back(Fr(-1));
  terminal.linear.push_back(std::move(coefficients));
  for(const auto& witness:witnesses)terminal.handles.push_back(witness.handle);
- sigma(io,terminal,io.prover()?&witnesses:nullptr,rng);
+ publicEqualitySigma(io,terminal,io.prover()?&witnesses:nullptr,rng);
 }
 
 struct Mask {
  unsigned m;std::size_t padded=1;std::vector<Fr>a;Fr blind=0,rho=0,claim=0;G1 commitment;Hidden sum;
  std::string role;Measure&measurement;Fr known_prefix=0,future_sum=0;
  Mask(IO&io,unsigned variables,const Hidden&initial,Random*rng,const std::string&name,Measure&measure):m(variables),role(name),measurement(measure){
-  while(padded<1+3*m)padded*=2;
-  std::vector<Fr>t(padded,Fr(0));t[0]=Fr(std::uint32_t(1)<<m);
-  if(m)std::fill(t.begin()+1,t.begin()+1+3*m,Fr(std::uint32_t(1)<<(m-1)));
+  const auto& t=hyrax_a2::lassoSumWeights(m);
+  padded=t.size();
   if(io.prover()){Timer timer(measure.seconds[0]);perf5::Scope generation(perf5::MaskGeneration);
    need(rng,"mask entropy required");a.assign(padded,Fr(0));
    for(unsigned i=0;i<=3*m;++i)a[i]=rng->scalar();
@@ -67,20 +66,22 @@ struct Mask {
    known_prefix=a[0];
    for(unsigned i=1;i<=3*m;++i)future_sum+=a[i];}
   {Timer timer(measure.seconds[1]);perf5::Scope commit(perf5::MaskCommitment);Writer w;if(io.prover()){commitment=hyrax_a3::vectorCommit(a,blind);w.point(commitment);}auto bytes=io.message(role+"/mask-vector",w.b);Reader r{bytes};commitment=r.point();r.end();sum=exchangeHidden(io,role+"/sum",io.prover()?r1::dot(a,t):Fr(0),rng);}
-  {Timer timer(measure.seconds[2]);perf5::Scope opening(perf5::MaskSumOpening);open(io,sum,t,rng,role+"/sum-opening");}
+  {Timer timer(measure.seconds[2]);perf5::Scope opening(perf5::MaskSumOpening);open(io,sum,nullptr,rng,role+"/sum-opening");}
   rho=io.coin(role+"/rho");need(!rho.isZero(),"Lasso mask rho must be nonzero");
   {Timer timer(measure.seconds[3]);perf4::Scope boundary("Lasso/initial-boundary",role,padded);Writer w;if(io.prover())w.scalar(initial.value+rho*sum.value);auto bytes=io.message(role+"/initial-claim",w.b);Reader r{bytes};claim=r.scalar();r.end();
    linear(io,{initial,sum,publicHidden(io,role+"/public-initial",claim)},{Fr(1),rho,Fr(-1)},rng,role+"/initial-boundary");
   }
  }
- void open(IO&io,const Hidden&h,const std::vector<Fr>&weights,Random*rng,const std::string&name){
+ void open(IO&io,const Hidden&h,const std::vector<Fr>*endpoint,Random*rng,const std::string&name){
   hyrax_a3::DotWitness witness;if(io.prover()){witness.values=a;witness.blind=blind;witness.evaluation=h;}
   stage2::ScopedIO scoped(io,name);
-  auto* workers=io.prover() && padded>=32?&detail::nativeWorkers():nullptr;
   if(hyrax_a2::selectedForMaskOpenings()){
-   hyrax_a2::dotProduct(scoped,name,commitment,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
+   auto* workers=io.prover() && padded>=32?&detail::nativeWorkers():nullptr;
+   hyrax_a2::lassoDotProduct(scoped,name,commitment,h.handle,m,endpoint,io.prover()?&witness:nullptr,rng,workers);
   }else{
    perf5::Scope a3(perf5::A3);
+   auto* workers=io.prover() && padded>=32?&detail::nativeWorkers():nullptr;
+   const auto& weights=endpoint?*endpoint:hyrax_a2::lassoSumWeights(m);
    hyrax_a3::dotProduct(scoped,commitment,h.handle,weights,io.prover()?&witness:nullptr,rng,workers);
   }
  }
@@ -120,9 +121,12 @@ struct Mask {
    value=sum;
   }else{
    std::vector<Fr>weights(padded,Fr(0));weights[0]=Fr(1);
-   for(unsigned j=0;j<m;++j){Fr power=r[j];for(unsigned k=0;k<3;++k){weights[1+3*j+k]=power;power*=r[j];}}
+   for(unsigned j=0;j<m;++j){
+    auto* powers=weights.data()+1+3*j;
+    powers[0]=r[j];powers[1]=r[j]*r[j];powers[2]=powers[1]*r[j];
+   }
    value=exchangeHidden(io,role+"/endpoint-mask",io.prover()?r1::dot(a,weights):Fr(0),rng);
-   open(io,value,weights,rng,role+"/endpoint-opening");
+   open(io,value,&weights,rng,role+"/endpoint-opening");
   }
   auto out=combine(io.session(),role+"/original-terminal",{publicHidden(io,role+"/public-terminal",claim),value},{Fr(1),-rho});
   bindPublic(io,role+"/original-terminal",encode(out.handle));return out;
@@ -145,19 +149,28 @@ std::array<Reduction,2> batch(IO&io,std::size_t n,const std::array<Hidden,2>&ini
  auto aggregate=combine(io.session(),role+"/aggregate-initial",{initial[0],initial[1]},alpha);io.bindReconstructed(role+"/aggregate-initial",encode(aggregate.handle));
  Mask mask(io,r1::log2exact(n),aggregate,rng,role+"/masked",measurement);
  std::vector<std::vector<Fr>>folded(detail::shiftedLeaves(inputs)?3:5);std::vector<Fr>point;Fr equality_prefix=1;std::size_t current=n;unsigned round=0;
+ std::optional<polynomial::Cubic<Fr>> next_polynomial;
  while(current>1){
   perf5::RoundProfile profile(current,round,io.prover());
   Timer timer(measurement.seconds[4]);std::vector<Fr>coeff(4,Fr(0));
   if(io.prover()){
    perf5::Scope polynomial_time(perf5::Polynomial);
    perf5::Scope round_time(round?perf5::PolynomialLater:perf5::PolynomialFirst);
-   const auto values=detail::batchProductRound(current,round,factors,folded,inputs,{alpha[0],alpha[1]},
+   const auto values=next_polynomial?*next_polynomial:detail::batchProductRound(current,round,factors,folded,inputs,{alpha[0],alpha[1]},
                                               equality_point?&(*equality_point)[round]:nullptr,equality_prefix);
    std::copy(values.begin(),values.end(),coeff.begin());
   }
   auto challenge=mask.exchangeRound(io,coeff,round);
-  if(io.prover())detail::foldBatchedProductRound(current,round,challenge,factors,folded,inputs,
-                                            equality_point?&(*equality_point)[round]:nullptr,equality_prefix);
+  if(io.prover()){
+   const auto* rho=equality_point?&(*equality_point)[round]:nullptr;
+   if(current>=65536 && detail::hasCompactProductEquality(current,round,inputs,rho) && detail::productFusionEnabled()){
+    next_polynomial=detail::fuseProductRound(current,round,challenge,folded,*inputs,{alpha[0],alpha[1]},
+                                             *rho,(*equality_point)[round+1],equality_prefix);
+   }else{
+    next_polynomial.reset();
+    detail::foldBatchedProductRound(current,round,challenge,factors,folded,inputs,rho,equality_prefix);
+   }
+  }
   point.push_back(challenge);current/=2;++round;
  }
  auto previous=mask.endpoint(io,point,rng);

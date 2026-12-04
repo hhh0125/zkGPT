@@ -36,6 +36,7 @@ class SigmaBatchQueue {
 
 // Every relation, full handle and mask is fixed before rho; B fixed before c.
 void sigma(IO&,const Relations&,const std::vector<Hidden>*,Random*);
+void publicEqualitySigma(IO&,const Relations&,const std::vector<Hidden>*,Random*);
 struct SumcheckInput{PC pc;std::size_t n=0,degree=0,target=0;std::string role;};
 enum class TerminalBackendKind { CSIPAResearchV1, HyraxA3Stage2V1, MasterBridgeA3V1 };
 struct SumcheckRelation{std::size_t n=0,degree=0;std::string role;};
